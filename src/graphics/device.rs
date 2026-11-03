@@ -912,6 +912,26 @@ impl Context {
             context_ring_bytes: n.blocks.iter().take(4).map(|b| b.bytes as u64).sum(),
             patcher_pool_bytes: n.blocks.iter().skip(4).map(|b| b.bytes as u64).sum(),
             patcher_host_bytes: unsafe { sceGxmShaderPatcherGetHostMemAllocated(n.patcher) }.into(),
+            patcher_buffer_used_bytes: unsafe {
+                sceGxmShaderPatcherGetBufferMemAllocated(n.patcher)
+            }
+            .into(),
+            patcher_vertex_usse_used_bytes: unsafe {
+                sceGxmShaderPatcherGetVertexUsseMemAllocated(n.patcher)
+            }
+            .into(),
+            patcher_fragment_usse_used_bytes: unsafe {
+                sceGxmShaderPatcherGetFragmentUsseMemAllocated(n.patcher)
+            }
+            .into(),
+            patcher_buffer_capacity_bytes: self.0.core.config.patcher_buffer_bytes.into(),
+            patcher_vertex_usse_capacity_bytes: self.0.core.config.patcher_vertex_usse_bytes.into(),
+            patcher_fragment_usse_capacity_bytes: self
+                .0
+                .core
+                .config
+                .patcher_fragment_usse_bytes
+                .into(),
             render_target_driver_bytes: self.0.core.rt_bytes.get(),
             imported_video_bytes: self.0.core.imported_video_bytes.get(),
             render_targets: self.0.targets.borrow().live_count() as u32,

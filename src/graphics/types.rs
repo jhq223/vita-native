@@ -253,6 +253,18 @@ pub struct MemoryUsage {
     pub patcher_pool_bytes: u64,
     /// Current patcher CPU storage returned by its native query.
     pub patcher_host_bytes: u64,
+    /// Live fixed data-pool usage from the native shader-patcher query.
+    pub patcher_buffer_used_bytes: u64,
+    /// Live patched vertex code from the native shader-patcher query.
+    pub patcher_vertex_usse_used_bytes: u64,
+    /// Live patched fragment code from the native shader-patcher query.
+    pub patcher_fragment_usse_used_bytes: u64,
+    /// Configured fixed patcher data-pool capacity.
+    pub patcher_buffer_capacity_bytes: u64,
+    /// Configured fixed patched vertex-code capacity.
+    pub patcher_vertex_usse_capacity_bytes: u64,
+    /// Configured fixed patched fragment-code capacity.
+    pub patcher_fragment_usse_capacity_bytes: u64,
     /// Actual uncached kernel block capacity backing all live render targets.
     pub render_target_driver_bytes: u64,
     /// Read-only media capacity mapped for sampling. Its physical budget belongs
