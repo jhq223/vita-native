@@ -90,6 +90,10 @@ until completion and load/store them across scene boundaries.
 GPU users finish. `read_depth_samples` reads a caller-selected sample grid directly
 from the tiled plane into caller-owned storage, including integer downsampling.
 Both interfaces preserve stencil and validate logical bounds.
+Depth readback first uses synchronous DMA into cached MAIN storage before CPU
+tile conversion. `read_depth_samples_with_scratch` accepts reusable caller-owned
+storage for the complete padded plane; the convenience method allocates that
+scratch for each call.
 
 `draw_with_state` accepts a complete `RasterState` with culling, depth comparison
 and writes, and independent front/back stencil operations and masks. State changes

@@ -25,6 +25,27 @@ fn sample_region(
     Ok(())
 }
 
+#[cfg(any(target_os = "vita", test))]
+fn sample_grid(
+    layout: super::DepthStencilLayout,
+    origin: [u32; 2],
+    size: [u32; 2],
+    step: [u32; 2],
+    source: &[f32],
+    output: &mut [f32],
+) {
+    let mut y = origin[1] as usize;
+    for row in output.chunks_exact_mut(size[0] as usize) {
+        let row_offset = (y / 32) * layout.stride as usize * 32 + (y % 32) * 32;
+        let mut x = origin[0] as usize;
+        for dest in row {
+            *dest = source[row_offset + (x / 32) * 1024 + x % 32];
+            x += step[0] as usize;
+        }
+        y += step[1] as usize;
+    }
+}
+
 #[cfg(target_os = "vita")]
 impl super::Context {
     /// Consume normalized floating-point depth rows synchronously. `stride` is
@@ -88,8 +109,9 @@ impl super::Context {
 
     /// Read a packed grid of normalized depth samples after this plane's GPU
     /// users complete. `size` counts output samples and `step` selects their
-    /// spacing in attachment pixels. This supports downsampling directly into
-    /// caller-owned storage without allocating a full-resolution intermediate.
+    /// spacing in attachment pixels. The output contains only selected samples;
+    /// temporary cached storage holds a DMA copy of the complete native tiles.
+    /// Use `read_depth_samples_with_scratch` to reuse that storage across calls.
     /// The last selected pixel must fit the attachment's logical extent.
     pub fn read_depth_samples(
         &self,
@@ -102,18 +124,43 @@ impl super::Context {
         self.same(&target.0.owner)?;
         sample_region(target.size(), origin, size, step, output.len())?;
         let layout = super::depth_stencil_layout(target.size())?;
-        self.await_allocation(&target.0.depth)?;
-        // SAFETY: the same owner and completion boundary as upload_depth; every
-        // selected sample was validated against the logical attachment above.
-        let source = unsafe {
-            core::slice::from_raw_parts(target.0.depth.ptr().cast::<f32>(), layout.depth_bytes / 4)
-        };
-        for (i, dest) in output.iter_mut().enumerate() {
-            let x = i as u32 % size[0];
-            let y = i as u32 / size[0];
-            let position = [origin[0] + x * step[0], origin[1] + y * step[1]];
-            *dest = source[layout.sample_offset(position).unwrap()];
+        let mut scratch = std::vec![0.0; layout.depth_bytes / 4];
+        self.read_depth_samples_with_scratch(target, origin, size, step, &mut scratch, output)
+    }
+
+    /// Read a packed sample grid through reusable, caller-owned cached MAIN
+    /// storage. `scratch` must hold the complete padded floating-point plane
+    /// reported by `depth_stencil_layout`; the output grid follows
+    /// `read_depth_samples`. A synchronous DMA first copies CDRAM tiles into
+    /// scratch, then CPU sampling accesses that cached copy. The method returns
+    /// after both buffers are CPU-visible and preserves original SDK errors.
+    pub fn read_depth_samples_with_scratch(
+        &self,
+        target: &super::DepthStencil,
+        origin: [u32; 2],
+        size: [u32; 2],
+        step: [u32; 2],
+        scratch: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        self.same(&target.0.owner)?;
+        sample_region(target.size(), origin, size, step, output.len())?;
+        let layout = super::depth_stencil_layout(target.size())?;
+        if scratch.len() < layout.depth_bytes / 4 {
+            return Err(Error::Invalid("depth readback scratch extent"));
         }
+        self.await_allocation(&target.0.depth)?;
+        // SAFETY: all GPU users completed, the source owns the complete padded
+        // plane, and the exclusive typed destination covers it with f32 alignment.
+        // sceDmacMemcpy uses the same cached-CPU destination contract as read_rgba.
+        super::memory::sdk("sceDmacMemcpy(read_depth_samples)", unsafe {
+            vitasdk_sys::sceDmacMemcpy(
+                scratch.as_mut_ptr().cast(),
+                target.0.depth.ptr().cast(),
+                layout.depth_bytes as u32,
+            )
+        })?;
+        sample_grid(layout, origin, size, step, scratch, output);
         Ok(())
     }
 }
@@ -130,5 +177,23 @@ mod tests {
         assert!(sample_region([65, 33], [0, 0], [2, 1], [u32::MAX, 1], 2).is_err());
         assert!(sample_region([65, 33], [0, 0], [2, 1], [0, 1], 2).is_err());
         assert!(sample_region([65, 33], [0, 0], [2, 1], [1, 1], 3).is_err());
+    }
+
+    #[test]
+    fn cached_grid_sampling_crosses_horizontal_and_vertical_tile_boundaries() {
+        let layout = super::super::depth_stencil_layout([65, 35]).unwrap();
+        let mut tiles = vec![0.0; layout.depth_bytes / 4];
+        for y in 0..layout.rows {
+            for x in 0..layout.stride {
+                tiles[layout.sample_offset([x, y]).unwrap()] = (1000 * y + x) as f32;
+            }
+        }
+        let mut output = [0.0; 34];
+        sample_grid(layout, [31, 31], [17, 2], [2, 2], &tiles, &mut output);
+        for (y, row) in output.chunks_exact(17).enumerate() {
+            for (x, value) in row.iter().enumerate() {
+                assert_eq!(*value, (1000 * (31 + 2 * y) + 31 + 2 * x) as f32);
+            }
+        }
     }
 }
