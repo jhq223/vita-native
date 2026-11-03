@@ -1077,6 +1077,9 @@ impl Context {
     }
     /// Copy consecutive top-left visible RGBA rows after this target's users complete.
     /// `first_row` and the number of rows in `output` must fit the target.
+    /// Large, tightly packed linear spans use synchronous DMA into caller-owned
+    /// CPU storage. Padded/tiled rows use layout-aware CPU copies. Both paths
+    /// return only after the output bytes are available; SDK failures propagate.
     pub fn read_rgba(&self, target: &Framebuffer, first_row: u32, output: &mut [u8]) -> Result<()> {
         self.same(&target.0.owner)?;
         let row = target.size()[0] as usize * 4;
@@ -1097,6 +1100,23 @@ impl Context {
         let source = unsafe {
             core::slice::from_raw_parts(t.0.allocation.ptr().cast::<u8>(), t.0.layout.bytes)
         };
+        if t.0.storage == TargetStorage::Linear
+            && t.0.layout.row_stride_bytes == row
+            && output.len() >= 32 << 10
+        {
+            let begin = first_row as usize * row;
+            let source = &source[begin..begin + output.len()];
+            // SAFETY: the native target has completed; the source owner and
+            // exclusive destination borrow remain live through synchronous DMA.
+            // This is the same cached-CPU destination contract used by video.
+            return sdk("sceDmacMemcpy(read_rgba)", unsafe {
+                sceDmacMemcpy(
+                    output.as_mut_ptr().cast(),
+                    source.as_ptr().cast(),
+                    output.len() as u32,
+                )
+            });
+        }
         for (y, dest) in output.chunks_exact_mut(row).enumerate() {
             let mut x = 0;
             while x < target.size()[0] as usize {
