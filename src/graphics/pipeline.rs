@@ -198,6 +198,22 @@ pub struct DepthStencilLayout {
     /// Bytes in the eight-bit stencil plane.
     pub stencil_bytes: usize,
 }
+impl DepthStencilLayout {
+    /// Sample index in the native tile plane, including padded edge pixels.
+    /// Tiles and the samples within each tile are both in scanline order.
+    /// Returns `None` for a position outside the complete padded allocation.
+    pub fn sample_offset(self, position: [u32; 2]) -> Option<usize> {
+        let [x, y] = position.map(|v| v as usize);
+        if x >= self.stride as usize || y >= self.rows as usize {
+            return None;
+        }
+        (y / 32)
+            .checked_mul(self.stride as usize)?
+            .checked_mul(32)?
+            .checked_add((x / 32).checked_mul(1024)?)?
+            .checked_add((y % 32) * 32 + x % 32)
+    }
+}
 
 /// Calculate the same extent used to allocate native depth and stencil planes.
 pub fn depth_stencil_layout(size: [u32; 2]) -> Result<DepthStencilLayout, super::Error> {
@@ -225,6 +241,28 @@ mod tests {
         assert_eq!(layout.stencil_bytes, 512 * 288);
         assert!(depth_stencil_layout([0, 272]).is_err());
         assert!(depth_stencil_layout([4097, 272]).is_err());
+    }
+
+    #[test]
+    fn depth_tiles_are_scanline_order_with_bijective_edge_padding() {
+        let layout = depth_stencil_layout([65, 33]).unwrap();
+        assert_eq!(layout.sample_offset([31, 0]), Some(31));
+        assert_eq!(layout.sample_offset([0, 1]), Some(32));
+        assert_eq!(layout.sample_offset([32, 0]), Some(1024));
+        assert_eq!(layout.sample_offset([0, 32]), Some(3072));
+        assert_eq!(layout.sample_offset([64, 32]), Some(5120));
+        assert_eq!(layout.sample_offset([95, 63]), Some(6143));
+        assert_eq!(layout.sample_offset([96, 0]), None);
+        assert_eq!(layout.sample_offset([0, 64]), None);
+        let mut seen = vec![false; layout.stencil_bytes];
+        for y in 0..layout.rows {
+            for x in 0..layout.stride {
+                let offset = layout.sample_offset([x, y]).unwrap();
+                assert!(!seen[offset]);
+                seen[offset] = true;
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 
     #[test]

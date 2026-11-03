@@ -404,6 +404,10 @@ impl Context {
             unsafe {
                 sceGxmSetVertexProgram(c, d.program.0.vertex[variants[0]]);
                 sceGxmSetFragmentProgram(c, d.program.0.fragment[variants[1]].1);
+                // A zero color mask may otherwise suppress the program, losing
+                // fragment discard and depth-replacement side effects.
+                sceGxmSetFrontFragmentProgramEnable(c, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+                sceGxmSetBackFragmentProgramEnable(c, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
             }
             // Context bindings outlive submissions; replace ownership after both native binds.
             *bound = Some(BoundProgram {

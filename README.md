@@ -86,6 +86,10 @@ with the supplied depth and stencil values. `framebuffer_with_depth_stencil`
 attaches them to a same-sized color target. Submitted scenes retain both planes
 until completion and load/store them across scene boundaries.
 `clear_depth_stencil` waits for users before updating selected planes.
+`upload_depth` imports normalized strided depth rows into a rectangle after its
+GPU users finish. `read_depth_samples` reads a caller-selected sample grid directly
+from the tiled plane into caller-owned storage, including integer downsampling.
+Both interfaces preserve stencil and validate logical bounds.
 
 `draw_with_state` accepts a complete `RasterState` with culling, depth comparison
 and writes, and independent front/back stencil operations and masks. State changes

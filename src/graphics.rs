@@ -11,6 +11,7 @@
 mod bindings;
 #[cfg(any(target_os = "vita", test))]
 mod completion;
+mod depth_io;
 mod diagnostics;
 #[cfg(any(target_os = "vita", test))]
 mod display_sync;
