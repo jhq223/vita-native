@@ -1,4 +1,4 @@
-//! CPU transfers of the native scanline-ordered 32-by-32 depth tiles.
+//! CPU transfers of native scanline-ordered 32-by-32 depth/stencil tiles.
 #[cfg(any(target_os = "vita", test))]
 use super::{Error, types::Result};
 
@@ -20,29 +20,27 @@ fn sample_region(
                 .is_none_or(|end| end >= extent[i])
         })
     {
-        return Err(Error::Invalid("depth sample region"));
+        return Err(Error::Invalid("depth/stencil sample region"));
     }
     Ok(())
 }
 
 #[cfg(any(target_os = "vita", test))]
-fn sample_grid(
+fn sample_grid<T: Copy>(
     layout: super::DepthStencilLayout,
     origin: [u32; 2],
     size: [u32; 2],
     step: [u32; 2],
-    source: &[f32],
-    output: &mut [f32],
+    source: &[T],
+    output: &mut [T],
 ) {
-    let mut y = origin[1] as usize;
-    for row in output.chunks_exact_mut(size[0] as usize) {
+    for (row_index, row) in output.chunks_exact_mut(size[0] as usize).enumerate() {
+        let y = origin[1] as usize + row_index * step[1] as usize;
         let row_offset = (y / 32) * layout.stride as usize * 32 + (y % 32) * 32;
-        let mut x = origin[0] as usize;
-        for dest in row {
+        for (column_index, dest) in row.iter_mut().enumerate() {
+            let x = origin[0] as usize + column_index * step[0] as usize;
             *dest = source[row_offset + (x / 32) * 1024 + x % 32];
-            x += step[0] as usize;
         }
-        y += step[1] as usize;
     }
 }
 
@@ -163,6 +161,39 @@ impl super::Context {
         sample_grid(layout, origin, size, step, scratch, output);
         Ok(())
     }
+
+    /// Read an eight-bit stencil sample grid through reusable cached MAIN
+    /// storage. The grid follows `read_depth_samples`; `scratch` must hold
+    /// `depth_stencil_layout(target.size())?.stencil_bytes` bytes. Waits for
+    /// the stencil plane's GPU users before DMA and preserves the depth plane.
+    pub fn read_stencil_samples_with_scratch(
+        &self,
+        target: &super::DepthStencil,
+        origin: [u32; 2],
+        size: [u32; 2],
+        step: [u32; 2],
+        scratch: &mut [u8],
+        output: &mut [u8],
+    ) -> Result<()> {
+        self.same(&target.0.owner)?;
+        sample_region(target.size(), origin, size, step, output.len())?;
+        let layout = super::depth_stencil_layout(target.size())?;
+        if scratch.len() < layout.stencil_bytes {
+            return Err(Error::Invalid("stencil readback scratch extent"));
+        }
+        self.await_allocation(&target.0.stencil)?;
+        // SAFETY: all stencil users completed, the source owns the complete
+        // padded plane, and the exclusive destination covers every copied byte.
+        super::memory::sdk("sceDmacMemcpy(read_stencil_samples)", unsafe {
+            vitasdk_sys::sceDmacMemcpy(
+                scratch.as_mut_ptr().cast(),
+                target.0.stencil.ptr().cast(),
+                layout.stencil_bytes as u32,
+            )
+        })?;
+        sample_grid(layout, origin, size, step, scratch, output);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +225,24 @@ mod tests {
             for (x, value) in row.iter().enumerate() {
                 assert_eq!(*value, (1000 * (31 + 2 * y) + 31 + 2 * x) as f32);
             }
+        }
+    }
+
+    #[test]
+    fn stencil_grid_selects_odd_native_centers_in_partial_edge_tiles() {
+        let layout = super::super::depth_stencil_layout([66, 34]).unwrap();
+        let mut tiles = vec![0; layout.stencil_bytes];
+        for y in 0..34 {
+            for x in 0..66 {
+                tiles[layout.sample_offset([x, y]).unwrap()] = (x ^ (y * 3)) as u8;
+            }
+        }
+        let mut output = [0; 33 * 17];
+        sample_grid(layout, [1, 1], [33, 17], [2, 2], &tiles, &mut output);
+        for (i, &value) in output.iter().enumerate() {
+            let x = i % 33 * 2 + 1;
+            let y = i / 33 * 2 + 1;
+            assert_eq!(value, (x ^ (y * 3)) as u8);
         }
     }
 }
