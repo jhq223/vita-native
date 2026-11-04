@@ -48,23 +48,26 @@ pub struct Draw<'a> {
 impl Context {
     pub(super) fn init_clear(&self, clear: ClearProgram<'_>) -> Result<()> {
         let create = |output| {
-            self.create_program(ProgramDescriptor {
-                output,
-                vertex: clear.vertex,
-                fragment: clear.fragment,
-                bindings: &[AttributeBinding {
-                    location: 0,
-                    name: clear.position_attribute,
-                }],
-                stride: 2,
-                attributes: &[VertexAttribute {
-                    location: 0,
-                    components: 2,
-                    offset: 0,
-                }],
-                instance: None,
-                clip_uniform: clear.clip_uniform,
-            })
+            self.create_program_variants(
+                ProgramDescriptor {
+                    output,
+                    vertex: clear.vertex,
+                    fragment: clear.fragment,
+                    bindings: &[AttributeBinding {
+                        location: 0,
+                        name: clear.position_attribute,
+                    }],
+                    stride: 2,
+                    attributes: &[VertexAttribute {
+                        location: 0,
+                        components: 2,
+                        offset: 0,
+                    }],
+                    instance: None,
+                    clip_uniform: clear.clip_uniform,
+                },
+                &[Blend::Replace],
+            )
         };
         let programs = [
             create(FragmentOutput::Patched)?,
