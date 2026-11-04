@@ -123,6 +123,7 @@ impl Context {
                 size: sizes[index],
                 format: formats[index],
                 strided: false,
+                read_only: true,
                 storage: super::TargetStorage::Linear,
                 mip_count: 1,
                 macrocell: None,

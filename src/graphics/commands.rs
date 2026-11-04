@@ -337,7 +337,21 @@ impl Context {
         }
         for t in d.textures {
             self.same(&t.0.owner)?;
-            if t.0.allocation.id() == target.0.texture.0.allocation.id() {
+            if t.format() == TextureFormat::R32Float && filter != TextureFilter::Nearest {
+                return Err(Error::Unsupported(
+                    "raw F32 texture queries require nearest filtering",
+                ));
+            }
+            let depth = target
+                .0
+                .depth_stencil
+                .as_ref()
+                .map(|d| [d.0.depth.id(), d.0.stencil.id()]);
+            if super::target_views::attachment_feedback(
+                target.0.texture.0.allocation.id(),
+                depth,
+                t.0.allocation.id(),
+            ) {
                 return Err(Error::Invalid("same scene texture feedback"));
             }
             if let (Some(source), Some(destination)) = (t.0.macrocell, target.macrocell())

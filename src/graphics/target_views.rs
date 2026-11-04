@@ -1,6 +1,10 @@
 //! Immutable linear target views sharing one unchanged color allocation.
 use super::{Error, TargetFormat, TargetStorage, TextureFormat, TextureLayout, types::Result};
 
+pub(super) fn attachment_feedback(color: usize, depth: Option<[usize; 2]>, sampled: usize) -> bool {
+    sampled == color || depth.is_some_and(|planes| planes.contains(&sampled))
+}
+
 fn reshape_layout(
     size: [u32; 2],
     format: TextureFormat,
@@ -84,6 +88,7 @@ impl super::Context {
             format: source.format(),
             layout,
             strided: true,
+            read_only: source.is_read_only(),
             storage: TargetStorage::Linear,
             mip_count: 1,
             macrocell: None,
@@ -95,6 +100,14 @@ impl super::Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sampled_depth_identity_cannot_alias_a_writable_scene_attachment() {
+        assert!(attachment_feedback(10, Some([20, 30]), 10));
+        assert!(attachment_feedback(10, Some([20, 30]), 20));
+        assert!(attachment_feedback(10, Some([20, 30]), 30));
+        assert!(!attachment_feedback(10, Some([20, 30]), 40));
+        assert!(!attachment_feedback(10, None, 20));
+    }
 
     #[test]
     fn equal_payload_views_keep_exact_dimensions_and_recompute_native_row_stride() {

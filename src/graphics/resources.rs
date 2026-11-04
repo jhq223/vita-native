@@ -17,6 +17,7 @@ pub(super) struct TextureInner {
     pub format: TextureFormat,
     pub layout: TextureLayout,
     pub strided: bool,
+    pub read_only: bool,
     pub storage: TargetStorage,
     pub mip_count: u32,
     pub macrocell: Option<super::macrotile::Cell>,
@@ -43,6 +44,10 @@ impl Texture {
     /// Physical allocation domain, retained across uploads and aliases.
     pub fn memory(&self) -> super::TextureMemory {
         self.0.allocation.memory()
+    }
+    /// Whether CPU uploads and GPU target writes are prohibited for this view.
+    pub fn is_read_only(&self) -> bool {
+        self.0.read_only || !self.0.allocation.writable()
     }
     /// Number of stored levels, including the base.
     pub fn mip_count(&self) -> u32 {
@@ -180,6 +185,7 @@ pub(super) fn texture_format(f: TextureFormat) -> u32 {
         TextureFormat::Rgba8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
         TextureFormat::Bgra8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB,
         TextureFormat::Rgba16Float => SCE_GXM_TEXTURE_FORMAT_F16F16F16F16_ABGR,
+        TextureFormat::R32Float => SCE_GXM_TEXTURE_FORMAT_F32_111R,
         TextureFormat::Luma8 => SCE_GXM_TEXTURE_FORMAT_U8_1RRR,
         TextureFormat::Coverage8 => SCE_GXM_TEXTURE_FORMAT_U8_RRRR,
         TextureFormat::LumaAlpha8 => SCE_GXM_TEXTURE_FORMAT_U8U8_GRRR,
@@ -325,6 +331,7 @@ impl Context {
             format,
             layout: l,
             strided,
+            read_only: false,
             storage,
             mip_count,
             macrocell: None,
@@ -365,7 +372,7 @@ impl Context {
         let mip = layout::mip_layout(t.size(), t.format(), t.mip_count(), level)?;
         let packed = mip.size[0] as usize * t.format().pixel_bytes();
         if t.0.strided
-            || !t.0.allocation.writable()
+            || t.is_read_only()
             || t.format().compressed()
             || rows == 0
             || row.checked_add(rows).is_none_or(|n| n > mip.size[1])
@@ -488,7 +495,7 @@ impl Context {
         let bpp = t.format().pixel_bytes();
         let row = size[0] as usize * bpp;
         if size.contains(&0)
-            || !t.0.allocation.writable()
+            || t.is_read_only()
             || t.format().compressed()
             || stride < row
             || layout::upload_span(size[1], stride, row).is_none_or(|span| span > data.len())
@@ -829,6 +836,9 @@ impl Context {
         self.same(&t.0.owner)?;
         if t.0.macrocell.is_some() {
             return Err(Error::Invalid("use the owning macrotile cell framebuffer"));
+        }
+        if t.is_read_only() {
+            return Err(Error::Invalid("read-only texture framebuffer"));
         }
         if encoding == SurfaceEncoding::Srgb
             && !matches!(t.format(), TextureFormat::Rgba8 | TextureFormat::Bgra8)

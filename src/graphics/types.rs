@@ -308,6 +308,8 @@ pub enum TextureFormat {
     Bgra8,
     /// Four IEEE half-float components.
     Rgba16Float,
+    /// One IEEE 32-bit float sampled as (R,1,1,1); raw queries require nearest filtering.
+    R32Float,
     /// One byte replicated to RGB with alpha one.
     Luma8,
     /// One byte replicated to RGBA, preserving alpha and red coverage consumers.

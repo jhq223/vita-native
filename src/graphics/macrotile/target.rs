@@ -125,6 +125,7 @@ impl Context {
                     row_stride_bytes: stride,
                 },
                 strided: true,
+                read_only: true,
                 storage: TargetStorage::Linear,
                 mip_count: 1,
                 macrocell: Some(super::Cell {

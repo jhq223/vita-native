@@ -94,6 +94,11 @@ Depth readback first uses synchronous DMA into cached MAIN storage before CPU
 tile conversion. `read_depth_samples_with_scratch` accepts reusable caller-owned
 storage for the complete padded plane; the convenience method allocates that
 scratch for each call.
+`depth_texture` creates a read-only, nearest-sampled F32 descriptor over that
+same depth allocation. Draw leases retain its original allocation identity, so
+CPU updates wait for sampled readers. A draw cannot sample its own attached
+depth/stencil plane. Later scenes may sample stored DF32 without changing its
+comparison precision or allocating another depth plane.
 
 `draw_with_state` accepts a complete `RasterState` with culling, depth comparison
 and writes, and independent front/back stencil operations and masks. State changes
