@@ -11,9 +11,12 @@ impl Context {
     /// No pixel memory is copied or allocated. Ordered scenes store DF32 before
     /// later sampling; sampling a plane attached to the same scene is rejected.
     /// The stencil plane and floating-point depth representation are preserved.
+    /// The texture's size includes complete 32x32 edge tiles; use the depth
+    /// attachment's logical size to select the visible region within that view.
     pub fn depth_texture(&self, depth: &DepthStencil) -> Result<Texture> {
         self.same(&depth.0.owner)?;
         let layout = depth_stencil_layout(depth.size())?;
+        let size = [layout.stride, layout.rows];
         let mut raw = unsafe { core::mem::zeroed() };
         // SAFETY: descriptor dimensions and tiled stride describe the complete
         // live DF32 allocation, retained with the same Allocation owner below.
@@ -22,8 +25,8 @@ impl Context {
                 &mut raw,
                 depth.0.depth.ptr().cast(),
                 SCE_GXM_TEXTURE_FORMAT_F32_111R,
-                depth.size()[0],
-                depth.size()[1],
+                size[0],
+                size[1],
                 1,
             )
         })?;
@@ -42,7 +45,7 @@ impl Context {
         Ok(Texture(Rc::new(TextureInner {
             allocation: depth.0.depth.clone(),
             raw: Cell::new(raw),
-            size: depth.size(),
+            size,
             format: TextureFormat::R32Float,
             layout: TextureLayout {
                 bytes: layout.depth_bytes,

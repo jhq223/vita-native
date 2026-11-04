@@ -45,7 +45,7 @@ impl Texture {
     pub fn memory(&self) -> super::TextureMemory {
         self.0.allocation.memory()
     }
-    /// Whether CPU uploads and GPU target writes are prohibited for this view.
+    /// Whether this descriptor permits sampling only.
     pub fn is_read_only(&self) -> bool {
         self.0.read_only || !self.0.allocation.writable()
     }
