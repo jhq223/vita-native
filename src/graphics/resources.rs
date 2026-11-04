@@ -403,6 +403,20 @@ impl Context {
         format: TargetFormat,
         storage: TargetStorage,
     ) -> Result<Texture> {
+        self.create_target_texture_with_memory(size, format, storage, super::TextureMemory::Cdram)
+    }
+    /// Allocate an offscreen target in CDRAM or uncached MAIN with the exact
+    /// `storage.layout` footprint. Both locations support GXM rendering and
+    /// PTLA copies; MAIN shares bandwidth with the CPU. Display buffers retain
+    /// their dedicated CDRAM allocation. Submission leases and completion
+    /// rules are identical for both locations.
+    pub fn create_target_texture_with_memory(
+        &self,
+        size: [u32; 2],
+        format: TargetFormat,
+        storage: TargetStorage,
+        memory: super::TextureMemory,
+    ) -> Result<Texture> {
         self.allocate_texture(
             size,
             match format {
@@ -412,7 +426,7 @@ impl Context {
             Some(storage),
             false,
             1,
-            super::TextureMemory::Cdram,
+            memory,
         )
     }
     pub(super) fn create_display_texture(&self, size: [u32; 2]) -> Result<Texture> {

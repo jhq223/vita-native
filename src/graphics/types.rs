@@ -93,7 +93,7 @@ pub struct DriverInfo {
     /// Offline shader profiles consumed by this device.
     pub shading_language: String,
 }
-/// Physical location of an owned sampled texture.
+/// Physical location of an owned sampled texture or offscreen target.
 /// Both domains are GPU-cached; MAIN allocations bypass the CPU cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureMemory {
