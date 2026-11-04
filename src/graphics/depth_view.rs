@@ -11,6 +11,8 @@ impl Context {
     /// No pixel memory is copied or allocated. Ordered scenes store DF32 before
     /// later sampling; sampling a plane attached to the same scene is rejected.
     /// The stencil plane and floating-point depth representation are preserved.
+    /// Shader queries must explicitly retain F32 precision (for example,
+    /// Cg `tex2D<float4>`); an ordinary query can compile to an F16 result.
     /// The texture's size includes complete 32x32 edge tiles; use the depth
     /// attachment's logical size to select the visible region within that view.
     pub fn depth_texture(&self, depth: &DepthStencil) -> Result<Texture> {
