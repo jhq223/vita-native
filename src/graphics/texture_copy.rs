@@ -1,4 +1,4 @@
-//! RGBA8 PTLA copies and their shared bounded layout/submission plan.
+//! Fragment-ordered PTLA copies of color textures and native depth planes.
 use super::{Error, TargetStorage, types::Result};
 
 #[derive(Clone, Copy)]
@@ -28,6 +28,85 @@ struct Address {
     offset: usize,
     origin: [u32; 2],
     stride: i32,
+}
+
+#[cfg(any(target_os = "vita", test))]
+struct DepthCopy {
+    origins: [[u32; 2]; 2],
+    size: [u32; 2],
+    layouts: [super::DepthStencilLayout; 2],
+}
+
+#[cfg(any(target_os = "vita", test))]
+impl DepthCopy {
+    fn new(extents: [[u32; 2]; 2], origins: [[u32; 2]; 2], size: [u32; 2]) -> Result<Self> {
+        if size.contains(&0)
+            || (0..2).any(|image| {
+                (0..2).any(|axis| {
+                    origins[image][axis]
+                        .checked_add(size[axis])
+                        .is_none_or(|end| end > extents[image][axis])
+                })
+            })
+        {
+            return Err(Error::Invalid("depth copy bounds"));
+        }
+        Ok(Self {
+            origins,
+            size,
+            layouts: [
+                super::depth_stencil_layout(extents[0])?,
+                super::depth_stencil_layout(extents[1])?,
+            ],
+        })
+    }
+
+    fn submit(
+        &self,
+        mut copy: impl FnMut([Address; 2], [u32; 2], bool) -> Result<()>,
+    ) -> Result<()> {
+        let [width, height] = self.size;
+        let mut y = 0;
+        while y < height {
+            let row = self.origins.map(|origin| (origin[1] + y) % 32);
+            let rows = (height - y).min(32 - row[0]).min(32 - row[1]);
+            let mut x = 0;
+            while x < width {
+                let col = self.origins.map(|origin| (origin[0] + x) % 32);
+                // The depth allocation is physically a scanline array of
+                // 4 KiB tiles. Full consecutive tiles can be RAW32 rows.
+                // Partial tiles use their own 128-byte in-tile row stride.
+                let tiles = if rows == 32 && col == [0; 2] {
+                    ((width - x) / 32).min(1024)
+                } else {
+                    0
+                };
+                let columns = if tiles != 0 {
+                    tiles * 32
+                } else {
+                    (width - x).min(32 - col[0]).min(32 - col[1])
+                };
+                let (size, stride) = if tiles != 0 {
+                    ([1024, tiles], 4096)
+                } else {
+                    ([columns, rows], 128)
+                };
+                let addresses = core::array::from_fn(|index| {
+                    let [left, top] = self.origins[index];
+                    let base = [left + x - col[index], top + y - row[index]];
+                    Address {
+                        offset: self.layouts[index].sample_offset(base).unwrap() * 4,
+                        origin: [col[index], row[index]],
+                        stride,
+                    }
+                });
+                copy(addresses, size, x + columns == width && y + rows == height)?;
+                x += columns;
+            }
+            y += rows;
+        }
+        Ok(())
+    }
 }
 impl Plan {
     fn new(
@@ -202,6 +281,83 @@ impl Plan {
 
 #[cfg(target_os = "vita")]
 impl super::Context {
+    /// Copy exact native DF32 samples between independently allocated depth
+    /// planes. The stencil planes and samples outside the rectangle are kept.
+    /// A depth allocation is a scanline of complete 32x32 tiles. RAW32 PTLA
+    /// views each tile as linear storage and never converts floating values.
+    /// The queue retains both planes through fragment-ordered completion.
+    pub fn copy_depth(
+        &self,
+        source: &super::DepthStencil,
+        source_origin: [u32; 2],
+        destination: &super::DepthStencil,
+        destination_origin: [u32; 2],
+        size: [u32; 2],
+    ) -> Result<()> {
+        use super::device::Lease;
+        use vitasdk_sys::*;
+        self.same(&source.0.owner)?;
+        self.same(&destination.0.owner)?;
+        if source.0.depth.id() == destination.0.depth.id() {
+            return Err(Error::Invalid(
+                "depth copy shares source and destination storage",
+            ));
+        }
+        let plan = DepthCopy::new(
+            [source.size(), destination.size()],
+            [source_origin, destination_origin],
+            size,
+        )?;
+        let owners = std::vec![
+            Lease::Allocation(source.0.depth.clone()),
+            Lease::Allocation(destination.0.depth.clone()),
+        ];
+        let mut state = self.0.state.borrow_mut();
+        self.end_scene(&mut state)?;
+        let (slot, notification) = self.reserve_slot(&mut state)?;
+        self.publish(&mut state, slot, notification, owners, 0);
+        plan.submit(|[src, dst], [width, height], last| {
+            // SAFETY: both retained, disjoint depth allocations cover the
+            // validated tile views. Every base is 4 KiB-aligned and RAW32 is
+            // submitted as LINEAR; the stencil allocations are never touched.
+            let code = unsafe {
+                sceGxmTransferCopy(
+                    width,
+                    height,
+                    0,
+                    0,
+                    SCE_GXM_TRANSFER_COLORKEY_NONE,
+                    SCE_GXM_TRANSFER_FORMAT_RAW32,
+                    SCE_GXM_TRANSFER_LINEAR,
+                    source.0.depth.ptr().cast::<u8>().add(src.offset).cast(),
+                    src.origin[0],
+                    src.origin[1],
+                    src.stride,
+                    SCE_GXM_TRANSFER_FORMAT_RAW32,
+                    SCE_GXM_TRANSFER_LINEAR,
+                    destination
+                        .0
+                        .depth
+                        .ptr()
+                        .cast::<u8>()
+                        .add(dst.offset)
+                        .cast(),
+                    dst.origin[0],
+                    dst.origin[1],
+                    dst.stride,
+                    core::ptr::null_mut(),
+                    SCE_GXM_TRANSFER_FRAGMENT_SYNC,
+                    if last {
+                        &notification
+                    } else {
+                        core::ptr::null()
+                    },
+                )
+            };
+            self.command("sceGxmTransferCopy(depth)", code)
+        })
+    }
+
     /// Check immutable rectangle/layout compatibility without issuing GPU work.
     /// Compatible rectangles can be submitted through `copy_texture`.
     pub fn supports_texture_copy(

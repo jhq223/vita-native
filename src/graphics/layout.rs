@@ -32,6 +32,25 @@ impl TargetStorage {
             Self::Tiled => remaining.min(32 - x % 32),
         }
     }
+
+    pub(crate) fn copy_rgba_rect(
+        self,
+        source: &[u8],
+        stride: usize,
+        [left, top]: [usize; 2],
+        width: usize,
+        output: &mut [u8],
+    ) {
+        for (y, row) in output.chunks_exact_mut(width * 4).enumerate() {
+            let mut x = 0;
+            while x < width {
+                let count = self.row_run(left + x, width - x);
+                let offset = self.byte_offset(left + x, top + y, stride, 4);
+                row[x * 4..(x + count) * 4].copy_from_slice(&source[offset..offset + count * 4]);
+                x += count;
+            }
+        }
+    }
 }
 /// Exact single-sample target storage including row or complete-tile padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +319,30 @@ mod tests {
         );
         assert!(target_layout_for([0, 64], TargetFormat::Rgba8, TargetStorage::Tiled).is_err());
         assert!(target_layout_for([4097, 64], TargetFormat::Rgba8, TargetStorage::Tiled).is_err());
+    }
+
+    #[test]
+    fn rgba_read_crop_packs_padded_rows_and_crosses_tile_edges() {
+        let extent = [57, 65];
+        let [left, top] = [29, 30];
+        let [width, height] = [14, 6];
+        let pixel = |x: usize, y: usize| [x as u8, y as u8, (x ^ y) as u8, (x + y) as u8];
+        for storage in [TargetStorage::Linear, TargetStorage::Tiled] {
+            let layout = storage.layout(extent, TargetFormat::Rgba8).unwrap();
+            let stride = layout.row_stride_bytes as usize;
+            let mut source = vec![0xa5; layout.texture_bytes as usize];
+            for y in 0..extent[1] as usize {
+                for x in 0..extent[0] as usize {
+                    let offset = storage.byte_offset(x, y, stride, 4);
+                    source[offset..offset + 4].copy_from_slice(&pixel(x, y));
+                }
+            }
+            let mut output = vec![0; width * height * 4];
+            storage.copy_rgba_rect(&source, stride, [left, top], width, &mut output);
+            for (i, rgba) in output.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(*rgba, pixel(left + i % width, top + i / width));
+            }
+        }
     }
 
     #[test]

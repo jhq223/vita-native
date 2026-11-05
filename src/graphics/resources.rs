@@ -1132,15 +1132,36 @@ impl Context {
     /// CPU storage. Padded/tiled rows use layout-aware CPU copies. Both paths
     /// return only after the output bytes are available; SDK failures propagate.
     pub fn read_rgba(&self, target: &Framebuffer, first_row: u32, output: &mut [u8]) -> Result<()> {
+        let width = target.size()[0];
+        let row = width as usize * 4;
+        if row == 0 || !output.len().is_multiple_of(row) {
+            return Err(Error::Invalid("capture extent"));
+        }
+        let rows =
+            u32::try_from(output.len() / row).map_err(|_| Error::Invalid("capture extent"))?;
+        self.read_rgba_rect(target, [0, first_row], [width, rows], output)
+    }
+
+    /// Read a top-left RGBA8 rectangle into tightly packed caller storage.
+    /// `output` is exactly `width * height * 4` bytes. This closes any scene
+    /// using the target and waits for its submitted users before copying.
+    /// All four stored channels are preserved, including the target's alpha.
+    pub fn read_rgba_rect(
+        &self,
+        target: &Framebuffer,
+        origin: [u32; 2],
+        size: [u32; 2],
+        output: &mut [u8],
+    ) -> Result<()> {
         self.same(&target.0.owner)?;
-        let row = target.size()[0] as usize * 4;
-        let rows = output.len().checked_div(row).unwrap_or(0);
         if target.texture().format() != TextureFormat::Rgba8
-            || row == 0
-            || !output.len().is_multiple_of(row)
-            || (first_row as usize)
-                .checked_add(rows)
-                .is_none_or(|end| end > target.size()[1] as usize)
+            || size[0] == 0
+            || (0..2).any(|axis| {
+                origin[axis]
+                    .checked_add(size[axis])
+                    .is_none_or(|end| end > target.size()[axis])
+            })
+            || output.len() != size[0] as usize * size[1] as usize * 4
         {
             return Err(Error::Invalid("capture extent"));
         }
@@ -1151,11 +1172,13 @@ impl Context {
         let source = unsafe {
             core::slice::from_raw_parts(t.0.allocation.ptr().cast::<u8>(), t.0.layout.bytes)
         };
+        let row = size[0] as usize * 4;
         if t.0.storage == TargetStorage::Linear
             && t.0.layout.row_stride_bytes == row
+            && origin[0] == 0
             && output.len() >= 32 << 10
         {
-            let begin = first_row as usize * row;
+            let begin = origin[1] as usize * row;
             let source = &source[begin..begin + output.len()];
             // SAFETY: the native target has completed; the source owner and
             // exclusive destination borrow remain live through synchronous DMA.
@@ -1168,20 +1191,13 @@ impl Context {
                 )
             });
         }
-        for (y, dest) in output.chunks_exact_mut(row).enumerate() {
-            let mut x = 0;
-            while x < target.size()[0] as usize {
-                let count = t.0.storage.row_run(x, target.size()[0] as usize - x);
-                let offset = t.0.storage.byte_offset(
-                    x,
-                    first_row as usize + y,
-                    t.0.layout.row_stride_bytes,
-                    4,
-                );
-                dest[x * 4..(x + count) * 4].copy_from_slice(&source[offset..offset + count * 4]);
-                x += count;
-            }
-        }
+        t.0.storage.copy_rgba_rect(
+            source,
+            t.0.layout.row_stride_bytes,
+            origin.map(|n| n as usize),
+            size[0] as usize,
+            output,
+        );
         Ok(())
     }
 }

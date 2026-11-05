@@ -18,6 +18,66 @@ fn tiled_surface(size: [u32; 2]) -> Surface {
 }
 
 #[test]
+fn raw_depth_copy_handles_mismatched_tile_phases_without_touching_neighbors() {
+    for (extents, origins, size, exact_calls) in [
+        (
+            [[128, 96], [192, 96]],
+            [[0, 32], [32, 0]],
+            [96, 64],
+            Some(2),
+        ),
+        ([[143, 79], [95, 111]], [[29, 13], [17, 30]], [74, 63], None),
+    ] {
+        let plan = DepthCopy::new(extents, origins, size).unwrap();
+        let [src, dst] = plan.layouts;
+        let mut destination = vec![usize::MAX; dst.depth_bytes / 4];
+        let mut calls = 0;
+        let mut final_call = None;
+        plan.submit(|[source, output], [width, height], last| {
+            calls += 1;
+            if last {
+                assert!(final_call.replace(calls).is_none());
+            }
+            assert_eq!(source.offset % 4096, 0);
+            assert_eq!(output.offset % 4096, 0);
+            let offset = |address: Address, x, y| {
+                address.offset / 4
+                    + (address.origin[1] + y) as usize * (address.stride as usize / 4)
+                    + (address.origin[0] + x) as usize
+            };
+            for y in 0..height {
+                for x in 0..width {
+                    let i = offset(source, x, y);
+                    assert!(i < src.depth_bytes / 4);
+                    let output = &mut destination[offset(output, x, y)];
+                    assert_eq!(*output, usize::MAX);
+                    *output = i;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(final_call, Some(calls));
+        if let Some(expected) = exact_calls {
+            assert_eq!(calls, expected);
+        }
+        let [dx, dy] = origins[1];
+        for y in 0..dst.rows {
+            for x in 0..dst.stride {
+                let expected = if (dx..dx + size[0]).contains(&x) && (dy..dy + size[1]).contains(&y)
+                {
+                    src.sample_offset([origins[0][0] + x - dx, origins[0][1] + y - dy])
+                        .unwrap()
+                } else {
+                    usize::MAX
+                };
+                assert_eq!(destination[dst.sample_offset([x, y]).unwrap()], expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn tiled_strips_rebase_zero_origins_and_copy_only_requested_logical_pixels() {
     for (source, source_origin, destination, destination_origin, size) in [
         ([96, 96], [0, 0], [96, 96], [0, 0], [96, 96]),
