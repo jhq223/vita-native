@@ -347,6 +347,33 @@ impl Context {
     ) -> Result<Texture> {
         self.allocate_texture(size, format, None, false, 1, memory)
     }
+    /// Copy a complete tightly packed linear RGBA8 image using synchronous DMA.
+    /// The source slice remains borrowed until DMA completion. Callers needing
+    /// an in-flight overwrite or a subrectangle use [`Self::upload`].
+    pub fn upload_linear_rgba_dma(&self, texture: &Texture, data: &[u8]) -> Result<()> {
+        self.same(&texture.0.owner)?;
+        self.poll()?;
+        let [width, height] = texture.size().map(|n| n as usize);
+        if texture.0.allocation.used()
+            || texture.is_read_only()
+            || texture.format() != TextureFormat::Rgba8
+            || texture.0.storage != TargetStorage::Linear
+            || texture.mip_count() != 1
+            || texture.0.layout.row_stride_bytes != width * 4
+            || data.len() != width * height * 4
+        {
+            return Err(Error::Invalid(
+                "DMA upload requires unused packed RGBA8 storage",
+            ));
+        }
+        sdk("sceDmacMemcpy(RGBA upload)", unsafe {
+            sceDmacMemcpy(
+                texture.0.allocation.ptr(),
+                data.as_ptr().cast(),
+                data.len() as u32,
+            )
+        })
+    }
     /// Allocate a complete sampled chain; count includes the base level (SDK mipCount).
     pub fn create_mip_texture(
         &self,

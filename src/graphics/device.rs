@@ -14,7 +14,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicI32, AtomicU32, Ordering},
+        atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
     },
 };
 use vitasdk_sys::*;
@@ -23,6 +23,7 @@ const DISPLAY_PENDING: u32 = 2;
 #[derive(Default)]
 struct DisplayState {
     completed: AtomicU32,
+    latched: AtomicU64,
     flips: AtomicU32,
     error: AtomicI32,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -76,6 +77,11 @@ unsafe extern "C" fn display_callback(data: *const core::ffi::c_void) {
             .ok();
     } else {
         state.flips.fetch_add(1, Ordering::Relaxed);
+        let vblank = unsafe { sceDisplayGetVcount() } as u32;
+        state.latched.store(
+            (u64::from(d.serial) << 32) | u64::from(vblank),
+            Ordering::Release,
+        );
     }
     state.timing.complete(callback_started);
     state.completed.store(d.serial, Ordering::Release);
@@ -878,6 +884,16 @@ impl Context {
         s.last_presented = s.screen;
         s.screen = (s.screen + 1) % screens.len();
         self.check("present completion")
+    }
+    /// Latest submitted display serial on this context.
+    pub fn display_submission(&self) -> u32 {
+        self.0.state.borrow().presents
+    }
+    /// Latest successful display callback's serial and observed Vita VBlank.
+    /// With VSync enabled the sample follows `sceDisplayWaitSetFrameBuf`.
+    pub fn display_latched(&self) -> (u32, u32) {
+        let value = self.0.core.native.display.latched.load(Ordering::Acquire);
+        ((value >> 32) as u32, value as u32)
     }
     /// Read the shared physical admission counters in constant time.
     /// Reuse this for planning; actual kernel allocation remains authoritative.
