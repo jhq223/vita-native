@@ -895,6 +895,44 @@ impl Context {
         let value = self.0.core.native.display.latched.load(Ordering::Acquire);
         ((value >> 32) as u32, value as u32)
     }
+    /// Read the current scanout buffer after its submitted serial has latched.
+    /// A serial superseded by another submission cannot identify a retained
+    /// screen slot. The output is tightly packed RGBA8 for the whole screen.
+    pub fn read_latched_rgba(&self, serial: u32, output: &mut [u8]) -> Result<()> {
+        self.check("latched display readback")?;
+        let state = self.0.state.borrow();
+        if self.0.display_detached.get()
+            || serial == 0
+            || serial != state.presents
+            || serial != self.display_latched().0
+            || state.last_presented == state.screen
+        {
+            return Err(Error::Invalid(
+                "display serial is not the latest latched submission",
+            ));
+        }
+        let [width, height] = self.output_size().map(|n| n as usize);
+        if output.len() != width * height * 4 {
+            return Err(Error::Invalid("capture extent"));
+        }
+        let screens = self.0.screens.borrow();
+        let texture = &screens[state.last_presented].0.texture.0;
+        // SAFETY: the successful display callback follows the queued GPU work
+        // on this screen's sync object. Only the thread owning this context can
+        // rotate the screens or submit more work, and drawing uses state.screen.
+        // Scanout and this copy both read the same retained CDRAM allocation.
+        let source = unsafe {
+            core::slice::from_raw_parts(texture.allocation.ptr().cast::<u8>(), texture.layout.bytes)
+        };
+        texture.storage.copy_rgba_rect(
+            source,
+            texture.layout.row_stride_bytes,
+            [0; 2],
+            width,
+            output,
+        );
+        Ok(())
+    }
     /// Read the shared physical admission counters in constant time.
     /// Reuse this for planning; actual kernel allocation remains authoritative.
     pub fn memory_state(&self) -> super::MemoryState {
