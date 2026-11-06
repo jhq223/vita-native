@@ -52,11 +52,11 @@ impl DepthCopies {
 
     fn submit(
         &self,
-        mut copy: impl FnMut([Address; 2], [u32; 2], bool) -> Result<()>,
+        mut copy: impl FnMut(usize, [Address; 2], [u32; 2], bool) -> Result<()>,
     ) -> Result<()> {
         for (index, plan) in self.0.iter().enumerate() {
             plan.submit(|addresses, size, last| {
-                copy(addresses, size, last && index + 1 == self.0.len())
+                copy(index, addresses, size, last && index + 1 == self.0.len())
             })?;
         }
         Ok(())
@@ -362,10 +362,18 @@ impl super::Context {
         self.end_scene(&mut state)?;
         let (slot, notification) = self.reserve_slot(&mut state)?;
         self.publish(&mut state, slot, notification, owners, 0);
-        plan.submit(|[src, dst], [width, height], last| {
+        let mut command_index = 0usize;
+        plan.submit(|region, [src, dst], [width, height], last| {
+            let command = command_index;
+            command_index += 1;
+            // SAFETY: the validated tile offsets remain within the retained
+            // allocations. Computing these pointers does not access memory.
+            let src_address = unsafe { source.0.depth.ptr().cast::<u8>().add(src.offset) };
+            let dst_address = unsafe { destination.0.depth.ptr().cast::<u8>().add(dst.offset) };
             // SAFETY: both retained, disjoint depth allocations cover the
-            // validated tile views. Every base is 4 KiB-aligned and RAW32 is
-            // submitted as LINEAR; the stencil allocations are never touched.
+            // validated tile views. Offsets select complete 4 KiB tiles within
+            // depth-surface-aligned allocations; RAW32 uses LINEAR addressing.
+            // The stencil allocations are never touched.
             let code = unsafe {
                 sceGxmTransferCopy(
                     width,
@@ -375,19 +383,13 @@ impl super::Context {
                     SCE_GXM_TRANSFER_COLORKEY_NONE,
                     SCE_GXM_TRANSFER_FORMAT_RAW32,
                     SCE_GXM_TRANSFER_LINEAR,
-                    source.0.depth.ptr().cast::<u8>().add(src.offset).cast(),
+                    src_address.cast(),
                     src.origin[0],
                     src.origin[1],
                     src.stride,
                     SCE_GXM_TRANSFER_FORMAT_RAW32,
                     SCE_GXM_TRANSFER_LINEAR,
-                    destination
-                        .0
-                        .depth
-                        .ptr()
-                        .cast::<u8>()
-                        .add(dst.offset)
-                        .cast(),
+                    dst_address.cast(),
                     dst.origin[0],
                     dst.origin[1],
                     dst.stride,
@@ -400,7 +402,19 @@ impl super::Context {
                     },
                 )
             };
-            self.command("sceGxmTransferCopy(depth)", code)
+            self.command_with_detail("sceGxmTransferCopy(depth)", code, || {
+                format!(
+                    "region={region}/{} command={command} src_size={:?} dst_size={:?} src_base={:p} dst_base={:p} src_bytes={} dst_bytes={} src_offset={} dst_offset={} src_ptr={src_address:p} dst_ptr={dst_address:p} src_xy={:?} dst_xy={:?} src_stride={} dst_stride={} width={width} height={height} format={:08x} type={:08x} flags={:08x} slot={slot} notification={:p} notify_address={:p} notify_value={} last={last}",
+                    plan.0.len(), source.size(), destination.size(),
+                    source.0.depth.ptr(), destination.0.depth.ptr(),
+                    source.0.depth.len(), destination.0.depth.len(), src.offset, dst.offset,
+                    src.origin, dst.origin, src.stride, dst.stride,
+                    SCE_GXM_TRANSFER_FORMAT_RAW32, SCE_GXM_TRANSFER_LINEAR,
+                    SCE_GXM_TRANSFER_FRAGMENT_SYNC,
+                    if last { &notification as *const _ } else { core::ptr::null() },
+                    notification.address, notification.value,
+                )
+            })
         })
     }
 

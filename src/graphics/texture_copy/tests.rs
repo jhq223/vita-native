@@ -97,7 +97,8 @@ fn depth_copy_batch_keeps_holes_and_notifies_only_after_the_last_region() {
     let mut destination = vec![usize::MAX; layout.depth_bytes / 4];
     let mut calls = 0;
     let mut notified = Vec::new();
-    plan.submit(|[source, output], [width, height], last| {
+    plan.submit(|region, [source, output], [width, height], last| {
+        assert!(region < regions.len());
         calls += 1;
         if last {
             notified.push(calls);
@@ -141,7 +142,7 @@ fn depth_copy_batch_keeps_holes_and_notifies_only_after_the_last_region() {
     let mut empty_calls = 0;
     DepthCopies::new(extents, &[])
         .unwrap()
-        .submit(|_, _, _| {
+        .submit(|_, _, _, _| {
             empty_calls += 1;
             Ok(())
         })
@@ -413,4 +414,61 @@ fn partial_submission_fault_retains_both_allocations_and_original_error() {
     assert_eq!(flights.borrow()[0].token.leases.borrow().len(), 2);
     assert!(weak_source.upgrade().is_some());
     assert!(weak_destination.upgrade().is_some());
+}
+
+#[test]
+fn depth_batch_failure_returns_its_first_parameters_and_keeps_both_planes_leased() {
+    let regions = [
+        super::super::DepthCopyRegion {
+            source: [0, 0],
+            destination: [32, 0],
+            size: [32, 32],
+        },
+        super::super::DepthCopyRegion {
+            source: [32, 32],
+            destination: [0, 32],
+            size: [32, 32],
+        },
+    ];
+    let plan = DepthCopies::new([[64, 64]; 2], &regions).unwrap();
+    let source = Rc::new(1);
+    let destination = Rc::new(2);
+    let weak_source = Rc::downgrade(&source);
+    let weak_destination = Rc::downgrade(&destination);
+    let notification = Cell::new(0);
+    let flights = RefCell::new(VecDeque::new());
+    retain(vec![source, destination], &notification, &flights);
+    let fault = Fault::default();
+    let mut calls = 0;
+    let error = plan.submit(|region, [src, dst], [width, height], _| {
+        let command = calls;
+        calls += 1;
+        if region == 1 {
+            fault.command_with_detail("sceGxmTransferCopy(depth)", -2141519849, || {
+                format!("region={region} command={command} width={width} height={height} src_stride={} dst_stride={}", src.stride, dst.stride)
+            })
+        } else {
+            Ok(())
+        }
+    }).unwrap_err();
+    assert_eq!(calls, 2);
+    assert!(
+        error
+            .to_string()
+            .contains("region=1 command=1 width=1024 height=1 src_stride=4096 dst_stride=4096")
+    );
+    let Error::Terminal(first) = error else {
+        panic!("terminal failure")
+    };
+    let Error::Terminal(drain) = fault.record("drain notification", -1) else {
+        panic!("terminal failure")
+    };
+    assert!(std::sync::Arc::ptr_eq(&first, &drain));
+    assert_eq!(drain.operation, "sceGxmTransferCopy(depth)");
+    notification.set(43);
+    let mut slots = Vec::new();
+    assert!(completion::collect(&mut flights.borrow_mut(), &mut slots, || fault.check()).is_err());
+    assert!(slots.is_empty());
+    assert_eq!(flights.borrow()[0].token.leases.borrow().len(), 2);
+    assert!(weak_source.upgrade().is_some() && weak_destination.upgrade().is_some());
 }

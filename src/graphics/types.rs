@@ -7,6 +7,8 @@ pub struct DeviceFault {
     pub operation: &'static str,
     /// Original signed SDK return code.
     pub code: i32,
+    /// Parameters captured when this first failure was recorded, when supplied.
+    pub detail: Option<String>,
 }
 /// Native errors retain the actual operation and SDK status.
 #[derive(Debug)]

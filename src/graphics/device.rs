@@ -530,6 +530,14 @@ impl Context {
     pub(super) fn command(&self, name: &'static str, code: i32) -> Result<()> {
         self.0.core.fault.command(name, code)
     }
+    pub(super) fn command_with_detail(
+        &self,
+        name: &'static str,
+        code: i32,
+        detail: impl FnOnce() -> String,
+    ) -> Result<()> {
+        self.0.core.fault.command_with_detail(name, code, detail)
+    }
     pub(super) fn same(&self, owner: &Rc<Core>) -> Result<()> {
         self.check("device owner")?;
         if !Rc::ptr_eq(owner, &self.0.core) {
