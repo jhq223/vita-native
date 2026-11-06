@@ -72,6 +72,10 @@ MAIN 块，每块保留自身的 `sceClibMspace` 与内核 UID。1 MiB 最小 ar
 并使用传入的深度和模板值初始化。`framebuffer_with_depth_stencil` 将它们附着到
 同尺寸颜色目标；场景提交保留两块存储至完成，并跨场景加载和存储其结果。
 `clear_depth_stencil` 等待使用者完成后清除指定平面。
+`copy_depth_regions` 在独立平面间精确复制 DF32 样本。完整且目的区域互不相交的
+tile 在提交前合并为合法 RAW32 条带；部分 tile 与重叠写入保留原顺序。最后一条
+命令的真实通知保留两端存储至整批完成。profiling 分开记录深度规划与深度、颜色
+传输的 SDK 调用次数及 CPU 壁钟耗时。
 
 `draw_with_state` 接收完整 `RasterState`：剔除、深度比较与写入，以及正反面各自的
 模板操作和掩码。状态变化时完整提交，相邻绘制状态相同时复用已有绑定；普通绘制恢复二维默认状态。

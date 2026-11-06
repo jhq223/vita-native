@@ -425,12 +425,12 @@ fn depth_batch_failure_returns_its_first_parameters_and_keeps_both_planes_leased
             size: [32, 32],
         },
         super::super::DepthCopyRegion {
-            source: [32, 32],
+            source: [800, 32],
             destination: [0, 32],
             size: [32, 32],
         },
     ];
-    let plan = DepthCopies::new([[64, 64]; 2], &regions).unwrap();
+    let plan = DepthCopies::new([[960, 64]; 2], &regions).unwrap();
     let source = Rc::new(1);
     let destination = Rc::new(2);
     let weak_source = Rc::downgrade(&source);
@@ -471,4 +471,109 @@ fn depth_batch_failure_returns_its_first_parameters_and_keeps_both_planes_leased
     assert!(slots.is_empty());
     assert_eq!(flights.borrow()[0].token.leases.borrow().len(), 2);
     assert!(weak_source.upgrade().is_some() && weak_destination.upgrade().is_some());
+}
+
+#[test]
+fn full_depth_alias_rows_preserve_each_sample_and_byte_in_both_directions() {
+    let extent = [960, 544];
+    let layout = super::super::depth_stencil_layout(extent).unwrap();
+    for reverse in [false, true] {
+        let regions: Vec<_> = (0..30)
+            .filter_map(|column| {
+                // Independent 5-bit tile-column rotation for the measured
+                // color32 depth interpretation at translation 0x400. Each
+                // native 32x32 tile contains four separately addressed phases.
+                let source = if reverse {
+                    ((column << 1) | (column >> 4)) & 31
+                } else {
+                    (column >> 1) | ((column & 1) << 4)
+                };
+                (source < 30).then_some(super::super::DepthCopyRegion {
+                    source: [source * 32, 0],
+                    destination: [column * 32, 0],
+                    size: [32, 544],
+                })
+            })
+            .collect();
+        assert_eq!(regions.len(), 29);
+        let execute = |commands: &[DepthCommand]| {
+            let mut data = vec![u32::MAX; layout.depth_bytes / 4];
+            for command in commands {
+                for y in 0..command.size[1] {
+                    for x in 0..command.size[0] {
+                        let [source, destination] = command.addresses.map(|a| {
+                            let value = a.offset as i64
+                                + (a.origin[1] + y) as i64 * a.stride as i64
+                                + (a.origin[0] + x) as i64 * 4;
+                            assert!(value >= 0 && value % 4 == 0);
+                            (value / 4) as usize
+                        });
+                        assert!(source < data.len() && destination < data.len());
+                        assert_eq!(data[destination], u32::MAX, "duplicate destination sample");
+                        data[destination] = source as u32;
+                    }
+                }
+            }
+            data
+        };
+        let mut original = Vec::new();
+        for (region, input) in regions.iter().enumerate() {
+            DepthCopy::new([extent; 2], [input.source, input.destination], input.size)
+                .unwrap()
+                .submit(|addresses, size, _| {
+                    original.push(DepthCommand {
+                        region,
+                        addresses,
+                        size,
+                    });
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(original.len(), 493);
+        let plan = DepthCopies::new([extent; 2], &regions).unwrap();
+        assert_eq!(plan.regions, 29);
+        assert_eq!(plan.commands.len(), 34);
+        let expected = execute(&original);
+        let actual = execute(&plan.commands);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.iter().filter(|&&sample| sample != u32::MAX).count(),
+            504832
+        );
+        assert_eq!(
+            actual.iter().filter(|&&sample| sample == u32::MAX).count() * 4,
+            69632
+        );
+        for y in 0..544 {
+            for x in 0..960 {
+                let column = x / 32;
+                let source_column = if reverse {
+                    ((column << 1) | (column >> 4)) & 31
+                } else {
+                    (column >> 1) | ((column & 1) << 4)
+                };
+                let destination = layout.sample_offset([x, y]).unwrap();
+                let source = if source_column < 30 {
+                    layout
+                        .sample_offset([source_column * 32 + x % 32, y])
+                        .unwrap() as u32
+                } else {
+                    u32::MAX
+                };
+                assert_eq!(actual[destination].to_le_bytes(), source.to_le_bytes());
+            }
+        }
+        let mut callbacks = 0;
+        let mut notifications = Vec::new();
+        plan.submit(|_, _, _, last| {
+            callbacks += 1;
+            if last {
+                notifications.push(callbacks);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(notifications, [34]);
+    }
 }

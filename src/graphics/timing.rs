@@ -18,11 +18,14 @@ pub(super) enum Call {
     NotificationCapacityWait,
     UploadCapacityWait,
     ResourceReplacementWait,
+    DepthCopyPlan,
+    DepthTransferCopy,
+    ColorTransferCopy,
 }
 #[derive(Default)]
 pub(super) struct Timings {
     #[cfg(feature = "profiling")]
-    calls: [Cell<NativeCallTiming>; 7],
+    calls: [Cell<NativeCallTiming>; 10],
     #[cfg(feature = "profiling")]
     thread: Cell<ThreadRunTiming>,
     #[cfg(feature = "profiling")]
@@ -69,6 +72,9 @@ impl Timings {
                 notification_capacity_wait: get(Call::NotificationCapacityWait),
                 upload_capacity_wait: get(Call::UploadCapacityWait),
                 resource_replacement_wait: get(Call::ResourceReplacementWait),
+                depth_copy_plan: get(Call::DepthCopyPlan),
+                depth_transfer_copy: get(Call::DepthTransferCopy),
+                color_transfer_copy: get(Call::ColorTransferCopy),
                 scene_end_thread: self.thread.get(),
                 scene_queue: self.queue.get(),
                 notifications: self.notifications.get(),
@@ -546,6 +552,9 @@ mod tests {
             Call::NotificationCapacityWait,
             Call::UploadCapacityWait,
             Call::ResourceReplacementWait,
+            Call::DepthCopyPlan,
+            Call::DepthTransferCopy,
+            Call::ColorTransferCopy,
         ] {
             assert_eq!(timings.measure(call, || 7), 7);
         }
@@ -560,6 +569,9 @@ mod tests {
                 snapshot.notification_capacity_wait,
                 snapshot.upload_capacity_wait,
                 snapshot.resource_replacement_wait,
+                snapshot.depth_copy_plan,
+                snapshot.depth_transfer_copy,
+                snapshot.color_transfer_copy,
             ] {
                 assert_eq!(timing.calls, 1);
             }

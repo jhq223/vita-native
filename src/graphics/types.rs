@@ -216,6 +216,12 @@ pub struct SubmissionTiming {
     pub upload_capacity_wait: NativeCallTiming,
     /// Explicit notification wait for resource readers before CPU replacement/capture.
     pub resource_replacement_wait: NativeCallTiming,
+    /// CPU wall span validating/planning/coalescing one depth-copy batch.
+    pub depth_copy_plan: NativeCallTiming,
+    /// Actual RAW32 depth TransferCopy SDK calls and their CPU wall spans.
+    pub depth_transfer_copy: NativeCallTiming,
+    /// Actual RGBA8 color TransferCopy SDK calls and their CPU wall spans.
+    pub color_transfer_copy: NativeCallTiming,
     /// Calling-thread execution and query overhead around EndScene; not GPU time.
     pub scene_end_thread: super::ThreadRunTiming,
     /// Shared scheduling-target and bounded slow-call observations.

@@ -38,26 +38,60 @@ struct DepthCopy {
 }
 
 #[cfg(any(target_os = "vita", test))]
-struct DepthCopies(Vec<DepthCopy>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DepthCommand {
+    // The original region containing this command's first physical row.
+    region: usize,
+    addresses: [Address; 2],
+    size: [u32; 2],
+}
+
+#[cfg(any(target_os = "vita", test))]
+mod stripes;
+
+#[cfg(any(target_os = "vita", test))]
+struct DepthCopies {
+    regions: usize,
+    commands: Vec<DepthCommand>,
+}
 
 #[cfg(any(target_os = "vita", test))]
 impl DepthCopies {
     fn new(extents: [[u32; 2]; 2], regions: &[super::DepthCopyRegion]) -> Result<Self> {
-        regions
+        // Validate the complete ordered input before constructing or submitting
+        // any command. The context has already rejected shared allocations.
+        let plans = regions
             .iter()
             .map(|region| DepthCopy::new(extents, [region.source, region.destination], region.size))
-            .collect::<Result<Vec<_>>>()
-            .map(Self)
+            .collect::<Result<Vec<_>>>()?;
+        let mut commands = Vec::new();
+        for (region, plan) in plans.iter().enumerate() {
+            plan.submit(|addresses, size, _| {
+                commands.push(DepthCommand {
+                    region,
+                    addresses,
+                    size,
+                });
+                Ok(())
+            })?;
+        }
+        Ok(Self {
+            regions: regions.len(),
+            commands: stripes::coalesce(commands),
+        })
     }
 
     fn submit(
         &self,
         mut copy: impl FnMut(usize, [Address; 2], [u32; 2], bool) -> Result<()>,
     ) -> Result<()> {
-        for (index, plan) in self.0.iter().enumerate() {
-            plan.submit(|addresses, size, last| {
-                copy(index, addresses, size, last && index + 1 == self.0.len())
-            })?;
+        for (index, command) in self.commands.iter().enumerate() {
+            copy(
+                command.region,
+                command.addresses,
+                command.size,
+                index + 1 == self.commands.len(),
+            )?;
         }
         Ok(())
     }
@@ -334,7 +368,11 @@ impl super::Context {
     /// Copy an ordered batch of exact DF32 rectangles between disjoint planes.
     /// All bounds are validated before submission. One completion slot retains
     /// both allocations until the last rectangle finishes; stencil and samples
-    /// outside the rectangles are preserved. An empty batch performs no work.
+    /// outside the rectangles are preserved. Complete tiles with disjoint writes
+    /// can be regrouped into equivalent RAW32 strips; partial tiles and overlapping
+    /// writes retain their original ordering. All commands are planned before any
+    /// are submitted, and only the final command publishes completion. An empty
+    /// batch performs no work.
     pub fn copy_depth_regions(
         &self,
         source: &super::DepthStencil,
@@ -350,8 +388,13 @@ impl super::Context {
                 "depth copy shares source and destination storage",
             ));
         }
-        let plan = DepthCopies::new([source.size(), destination.size()], regions)?;
-        if plan.0.is_empty() {
+        let plan = self
+            .0
+            .timing
+            .measure(super::timing::Call::DepthCopyPlan, || {
+                DepthCopies::new([source.size(), destination.size()], regions)
+            })?;
+        if plan.commands.is_empty() {
             return Ok(());
         }
         let owners = std::vec![
@@ -374,7 +417,7 @@ impl super::Context {
             // validated tile views. Offsets select complete 4 KiB tiles within
             // depth-surface-aligned allocations; RAW32 uses LINEAR addressing.
             // The stencil allocations are never touched.
-            let code = unsafe {
+            let code = self.0.timing.measure(super::timing::Call::DepthTransferCopy, || unsafe {
                 sceGxmTransferCopy(
                     width,
                     height,
@@ -401,11 +444,11 @@ impl super::Context {
                         core::ptr::null()
                     },
                 )
-            };
+            });
             self.command_with_detail("sceGxmTransferCopy(depth)", code, || {
                 format!(
                     "region={region}/{} command={command} src_size={:?} dst_size={:?} src_base={:p} dst_base={:p} src_bytes={} dst_bytes={} src_offset={} dst_offset={} src_ptr={src_address:p} dst_ptr={dst_address:p} src_xy={:?} dst_xy={:?} src_stride={} dst_stride={} width={width} height={height} format={:08x} type={:08x} flags={:08x} slot={slot} notification={:p} notify_address={:p} notify_value={} last={last}",
-                    plan.0.len(), source.size(), destination.size(),
+                    plan.regions, source.size(), destination.size(),
                     source.0.depth.ptr(), destination.0.depth.ptr(),
                     source.0.depth.len(), destination.0.depth.len(), src.offset, dst.offset,
                     src.origin, dst.origin, src.stride, dst.stride,
@@ -484,47 +527,50 @@ impl super::Context {
                 // The final notification covers all FIFO transfers. BeginScene uses
                 // FRAGMENT_TRANSFER_SYNC, establishing fragment -> transfer -> fragment.
                 // These offscreen textures need no display sync object.
-                let code = unsafe {
-                    sceGxmTransferCopy(
-                        tile.size[0],
-                        tile.size[1],
-                        0,
-                        0,
-                        SCE_GXM_TRANSFER_COLORKEY_NONE,
-                        SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR,
-                        storage,
-                        source
-                            .0
-                            .allocation
-                            .ptr()
-                            .cast::<u8>()
-                            .add(src.offset)
-                            .cast_const()
-                            .cast(),
-                        src.origin[0],
-                        src.origin[1],
-                        src.stride,
-                        SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR,
-                        storage,
-                        destination
-                            .0
-                            .allocation
-                            .ptr()
-                            .cast::<u8>()
-                            .add(dst.offset)
-                            .cast(),
-                        dst.origin[0],
-                        dst.origin[1],
-                        dst.stride,
-                        core::ptr::null_mut(),
-                        SCE_GXM_TRANSFER_FRAGMENT_SYNC,
-                        if tile.last {
-                            &notification
-                        } else {
-                            core::ptr::null()
-                        },
-                    )
-                };
+                let code =
+                    self.0
+                        .timing
+                        .measure(super::timing::Call::ColorTransferCopy, || unsafe {
+                            sceGxmTransferCopy(
+                                tile.size[0],
+                                tile.size[1],
+                                0,
+                                0,
+                                SCE_GXM_TRANSFER_COLORKEY_NONE,
+                                SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR,
+                                storage,
+                                source
+                                    .0
+                                    .allocation
+                                    .ptr()
+                                    .cast::<u8>()
+                                    .add(src.offset)
+                                    .cast_const()
+                                    .cast(),
+                                src.origin[0],
+                                src.origin[1],
+                                src.stride,
+                                SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR,
+                                storage,
+                                destination
+                                    .0
+                                    .allocation
+                                    .ptr()
+                                    .cast::<u8>()
+                                    .add(dst.offset)
+                                    .cast(),
+                                dst.origin[0],
+                                dst.origin[1],
+                                dst.stride,
+                                core::ptr::null_mut(),
+                                SCE_GXM_TRANSFER_FRAGMENT_SYNC,
+                                if tile.last {
+                                    &notification
+                                } else {
+                                    core::ptr::null()
+                                },
+                            )
+                        });
                 self.command("sceGxmTransferCopy(texture)", code)
             },
         )
