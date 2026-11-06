@@ -78,6 +78,78 @@ fn raw_depth_copy_handles_mismatched_tile_phases_without_touching_neighbors() {
 }
 
 #[test]
+fn depth_copy_batch_keeps_holes_and_notifies_only_after_the_last_region() {
+    let extents = [[160, 96], [160, 96]];
+    let regions = [
+        super::super::DepthCopyRegion {
+            source: [32, 0],
+            destination: [0, 32],
+            size: [31, 40],
+        },
+        super::super::DepthCopyRegion {
+            source: [0, 32],
+            destination: [96, 0],
+            size: [48, 64],
+        },
+    ];
+    let plan = DepthCopies::new(extents, &regions).unwrap();
+    let layout = super::super::depth_stencil_layout(extents[0]).unwrap();
+    let mut destination = vec![usize::MAX; layout.depth_bytes / 4];
+    let mut calls = 0;
+    let mut notified = Vec::new();
+    plan.submit(|[source, output], [width, height], last| {
+        calls += 1;
+        if last {
+            notified.push(calls);
+        }
+        let offset = |address: Address, x, y| {
+            address.offset / 4
+                + (address.origin[1] + y) as usize * (address.stride as usize / 4)
+                + (address.origin[0] + x) as usize
+        };
+        for y in 0..height {
+            for x in 0..width {
+                let at = offset(output, x, y);
+                assert_eq!(destination[at], usize::MAX);
+                destination[at] = offset(source, x, y);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(notified, [calls]);
+    for y in 0..extents[1][1] {
+        for x in 0..extents[1][0] {
+            let expected = regions
+                .iter()
+                .find_map(|region| {
+                    let [dx, dy] = region.destination;
+                    let [width, height] = region.size;
+                    ((dx..dx + width).contains(&x) && (dy..dy + height).contains(&y)).then(|| {
+                        layout
+                            .sample_offset([region.source[0] + x - dx, region.source[1] + y - dy])
+                            .unwrap()
+                    })
+                })
+                .unwrap_or(usize::MAX);
+            assert_eq!(destination[layout.sample_offset([x, y]).unwrap()], expected);
+        }
+    }
+    let mut invalid = regions;
+    invalid[1].size[0] = 161;
+    assert!(DepthCopies::new(extents, &invalid).is_err());
+    let mut empty_calls = 0;
+    DepthCopies::new(extents, &[])
+        .unwrap()
+        .submit(|_, _, _| {
+            empty_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(empty_calls, 0);
+}
+
+#[test]
 fn tiled_strips_rebase_zero_origins_and_copy_only_requested_logical_pixels() {
     for (source, source_origin, destination, destination_origin, size) in [
         ([96, 96], [0, 0], [96, 96], [0, 0], [96, 96]),

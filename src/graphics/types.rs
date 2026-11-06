@@ -342,6 +342,16 @@ pub enum TextureFilter {
     /// Linear interpolation of adjacent texels.
     Linear,
 }
+/// One unscaled rectangle in an ordered native DF32 copy batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthCopyRegion {
+    /// Top-left source sample coordinate.
+    pub source: [u32; 2],
+    /// Top-left destination sample coordinate.
+    pub destination: [u32; 2],
+    /// Width and height in native samples.
+    pub size: [u32; 2],
+}
 /// Pipeline output variants prepared when a program is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blend {

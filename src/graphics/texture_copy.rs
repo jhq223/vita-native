@@ -38,6 +38,32 @@ struct DepthCopy {
 }
 
 #[cfg(any(target_os = "vita", test))]
+struct DepthCopies(Vec<DepthCopy>);
+
+#[cfg(any(target_os = "vita", test))]
+impl DepthCopies {
+    fn new(extents: [[u32; 2]; 2], regions: &[super::DepthCopyRegion]) -> Result<Self> {
+        regions
+            .iter()
+            .map(|region| DepthCopy::new(extents, [region.source, region.destination], region.size))
+            .collect::<Result<Vec<_>>>()
+            .map(Self)
+    }
+
+    fn submit(
+        &self,
+        mut copy: impl FnMut([Address; 2], [u32; 2], bool) -> Result<()>,
+    ) -> Result<()> {
+        for (index, plan) in self.0.iter().enumerate() {
+            plan.submit(|addresses, size, last| {
+                copy(addresses, size, last && index + 1 == self.0.len())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "vita", test))]
 impl DepthCopy {
     fn new(extents: [[u32; 2]; 2], origins: [[u32; 2]; 2], size: [u32; 2]) -> Result<Self> {
         if size.contains(&0)
@@ -294,6 +320,27 @@ impl super::Context {
         destination_origin: [u32; 2],
         size: [u32; 2],
     ) -> Result<()> {
+        self.copy_depth_regions(
+            source,
+            destination,
+            &[super::DepthCopyRegion {
+                source: source_origin,
+                destination: destination_origin,
+                size,
+            }],
+        )
+    }
+
+    /// Copy an ordered batch of exact DF32 rectangles between disjoint planes.
+    /// All bounds are validated before submission. One completion slot retains
+    /// both allocations until the last rectangle finishes; stencil and samples
+    /// outside the rectangles are preserved. An empty batch performs no work.
+    pub fn copy_depth_regions(
+        &self,
+        source: &super::DepthStencil,
+        destination: &super::DepthStencil,
+        regions: &[super::DepthCopyRegion],
+    ) -> Result<()> {
         use super::device::Lease;
         use vitasdk_sys::*;
         self.same(&source.0.owner)?;
@@ -303,11 +350,10 @@ impl super::Context {
                 "depth copy shares source and destination storage",
             ));
         }
-        let plan = DepthCopy::new(
-            [source.size(), destination.size()],
-            [source_origin, destination_origin],
-            size,
-        )?;
+        let plan = DepthCopies::new([source.size(), destination.size()], regions)?;
+        if plan.0.is_empty() {
+            return Ok(());
+        }
         let owners = std::vec![
             Lease::Allocation(source.0.depth.clone()),
             Lease::Allocation(destination.0.depth.clone()),
