@@ -1,6 +1,6 @@
 /* Process-wide C/newlib/Rust allocation. No callback into Rust or malloc here.
- * Each arena owns one kernel UID and one sceClibMspace. Objects whose backing
- * exceeds QUANTUM own their arena exclusively; small metadata cannot pin it.
+ * Each arena owns one kernel UID and one sceClibMspace. Pooled objects share
+ * only a power-of-two size class; objects larger than half a pool own a block.
  * The outer kernel mutex protects the descriptor/index arrays and mspaces. */
 #include <stdint.h>
 #include <stddef.h>
@@ -19,11 +19,13 @@
 #define PAGE 4096u
 #define READY 1
 #define RETIRED 2
+enum { POOL_CLASSES = 8, DEDICATED = POOL_CLASSES };
+_Static_assert((PAGE << (POOL_CLASSES - 1)) == QUANTUM / 2, "page-to-half-quantum classes");
 
 typedef struct Arena {
     void *base;
     SceClibMspace space;
-    uint32_t bytes, live;
+    uint32_t bytes, live, size_class;
     int uid, state, warm;
 } Arena;
 typedef struct HeapStats {
@@ -34,7 +36,7 @@ typedef struct HeapStats {
 } HeapStats;
 static SceKernelLwMutexWork heap_mutex;
 static Arena arenas[ARENA_LIMIT];
-static Arena *ordered[ARENA_LIMIT], *hint;
+static Arena *ordered[ARENA_LIMIT], *hints[POOL_CLASSES];
 static uint32_t ordered_count, cpu_committed, cpu_peak, arena_count;
 static uint32_t release_failures;
 static int initialized;
@@ -77,7 +79,8 @@ static void forget_index(Arena *arena) {
             break;
         }
     }
-    if (hint == arena) hint = NULL;
+    if (arena->size_class < POOL_CLASSES && hints[arena->size_class] == arena)
+        hints[arena->size_class] = NULL;
 }
 static void insert_index(Arena *arena) {
     uint32_t i = ordered_count;
@@ -133,11 +136,21 @@ static uint32_t arena_bytes(uint32_t request, uint32_t alignment) {
     uint64_t extent = (uint64_t)request + alignment + PAGE;
     if (extent > UINT32_MAX - (PAGE - 1)) return 0;
     uint32_t bytes = ((uint32_t)extent + PAGE - 1) & ~(PAGE - 1);
-    return bytes < QUANTUM ? QUANTUM : bytes;
+    return bytes;
 }
-static Arena *new_arena(uint32_t request, uint32_t alignment, int warm) {
+static uint32_t size_class(uint32_t request, uint32_t alignment) {
+    /* Adjacent powers of two keep payloads with comparable footprints in one
+     * pool. Above half a pool, even two such objects cannot share its backing. */
+    uint64_t footprint = (uint64_t)request + alignment;
+    uint32_t maximum = PAGE;
+    for (uint32_t group = 0; group < POOL_CLASSES; ++group, maximum <<= 1)
+        if (footprint <= maximum) return group;
+    return DEDICATED;
+}
+static Arena *new_arena(uint32_t request, uint32_t alignment, uint32_t group, int warm) {
     uint32_t bytes = arena_bytes(request, alignment);
     if (!bytes) return NULL;
+    if (group != DEDICATED && bytes < QUANTUM) bytes = QUANTUM;
     Arena *a = NULL;
     for (uint32_t i = 0; i < ARENA_LIMIT; ++i)
         if (!arenas[i].state) { a = &arenas[i]; break; }
@@ -145,7 +158,8 @@ static Arena *new_arena(uint32_t request, uint32_t alignment, int warm) {
     int uid = sceKernelAllocMemBlock("process-heap", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_RW,
         bytes, NULL);
     if (uid < 0) { last_error = uid; vn_main_refund(bytes); return NULL; }
-    *a = (Arena){ .bytes = bytes, .uid = uid, .state = RETIRED, .warm = warm };
+    *a = (Arena){ .bytes = bytes, .size_class = group,
+        .uid = uid, .state = RETIRED, .warm = warm };
     ++arena_count;
     cpu_committed += bytes;
     if (cpu_committed > cpu_peak) cpu_peak = cpu_committed;
@@ -177,7 +191,7 @@ int vn_heap_init(void) {
     int code = sceKernelCreateLwMutex(&heap_mutex, "process-heap", 2, 0, NULL);
     if (code < 0) return code;
     initialized = 1;
-    if (observe_main_limit() < 0 || !new_arena(1, 8, 1)) return -1;
+    if (observe_main_limit() < 0 || !new_arena(1, 8, 0, 1)) return -1;
     return 0;
 }
 int vn_heap_configure(void) {
@@ -210,26 +224,26 @@ static void *allocate_locked(uint32_t size, uint32_t alignment) {
     if (alignment < 8) alignment = 8;
     uint32_t bytes = arena_bytes(size, alignment);
     if (!bytes) return NULL;
-    int ordinary = bytes == QUANTUM;
-    Arena *a = ordinary ? hint : NULL;
+    uint32_t group = size_class(size, alignment);
+    Arena *a = group < POOL_CLASSES ? hints[group] : NULL;
     void *p = a ? in_arena(a, alignment, size) : NULL;
-    if (!p && ordinary) {
+    if (!p && group < POOL_CLASSES) {
         for (uint32_t i = 0; i < ordered_count; ++i) {
             Arena *candidate = ordered[i];
-            if (candidate == a || candidate->bytes != QUANTUM) continue;
+            if (candidate == a || candidate->size_class != group) continue;
             p = in_arena(candidate, alignment, size);
             if (p) { a = candidate; break; }
         }
     }
     if (!p) {
         retry_retired();
-        a = new_arena(size, alignment, 0);
+        a = new_arena(size, alignment, group, 0);
         if (!a) return NULL;
         p = in_arena(a, alignment, size);
         if (!p) { release_arena(a); return NULL; }
     }
     ++a->live;
-    if (ordinary) hint = a;
+    if (group < POOL_CLASSES) hints[group] = a;
     return p;
 }
 static void free_locked(Arena *a, void *p) {
@@ -267,9 +281,9 @@ void *vn_heap_realloc(void *p, uint32_t size) {
     if (lock_heap() < 0) return NULL;
     Arena *a = owner(p);
     uint32_t bytes = arena_bytes(size, 8);
-    /* A large object shrinking into an ordinary request must move too: keeping
-     * a tiny object in the oversized arena would preserve lifetime pinning. */
-    int same_class = a && bytes && ((a->bytes == QUANTUM) == (bytes == QUANTUM));
+    /* Realloc must not introduce a smaller or larger class into an existing
+     * pool, even when its mspace could satisfy that request in place. */
+    int same_class = a && bytes && a->size_class == size_class(size, 8);
     void *next = same_class ? sceClibMspaceRealloc(a->space, p, size) : NULL;
     if (a && !next) {
         /* The old allocation stays live through both admission and allocation.

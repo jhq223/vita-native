@@ -40,6 +40,127 @@ impl Drop for Process {
     }
 }
 #[test]
+fn subquantum_payload_arenas_release_while_metadata_stays_live() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    let quantum = initial.warm_bytes;
+    for bytes in [quantum / 2 + 76, quantum / 4 + 76, quantum / 8 + 76] {
+        let count = quantum / bytes + 1;
+        let mut payloads = Vec::new();
+        let mut metadata = Vec::new();
+        // SAFETY: each pair owns distinct native allocations. Keep all small
+        // objects alive while releasing enough payloads to span an arena.
+        unsafe {
+            for _ in 0..count {
+                let payload = vn_heap_malloc(bytes);
+                let header = vn_heap_malloc(64);
+                assert!(!payload.is_null() && !header.is_null());
+                core::ptr::write_bytes(header, 0x61, 64);
+                payloads.push(payload);
+                metadata.push(header);
+            }
+            for payload in payloads {
+                vn_heap_free(payload);
+            }
+            let retained = stats().unwrap();
+            assert_eq!(retained.live_allocations, count);
+            assert_eq!(
+                retained.cpu_committed, initial.cpu_committed,
+                "payload bytes={bytes}"
+            );
+            for header in metadata {
+                assert_eq!(*header.cast::<u8>().add(63), 0x61);
+                vn_heap_free(header);
+            }
+        }
+    }
+    assert_eq!(stats().unwrap().live_allocations, 0);
+}
+#[test]
+fn pooled_payloads_reuse_their_class_without_retaining_other_classes() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // SAFETY: same-sized payloads share backing, while the retained metadata
+    // owns a separate size class and remains valid after that backing is freed.
+    unsafe {
+        let metadata = vn_heap_malloc(64);
+        assert!(!metadata.is_null());
+        core::ptr::write_bytes(metadata, 0x61, 64);
+        for bytes in [8 * 1024, 32 * 1024, 128 * 1024, 256 * 1024] {
+            let first = vn_heap_malloc(bytes);
+            assert!(!first.is_null());
+            let first_backing = stats().unwrap();
+            assert_eq!(first_backing.arena_count, initial.arena_count + 1);
+            let second = vn_heap_malloc(bytes);
+            assert!(!second.is_null());
+            assert_eq!(stats().unwrap().cpu_committed, first_backing.cpu_committed);
+            vn_heap_free(first);
+            assert_eq!(stats().unwrap().cpu_committed, first_backing.cpu_committed);
+            vn_heap_free(second);
+            assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+            assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
+        }
+        vn_heap_free(metadata);
+    }
+}
+#[test]
+fn realloc_between_pooled_classes_preserves_peers_and_releases_old_backing() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // SAFETY: peers keep their source arena alive across a class-changing
+    // realloc. Every successful replacement transfers the old object's owner.
+    unsafe {
+        let original = vn_heap_malloc(128 * 1024);
+        let peer = vn_heap_malloc(128 * 1024);
+        assert!(!original.is_null() && !peer.is_null());
+        core::ptr::write_bytes(original, 0x37, 64);
+        core::ptr::write_bytes(peer, 0x61, 64);
+        let replacement = vn_heap_realloc(original, 64 * 1024);
+        assert!(!replacement.is_null());
+        assert_eq!(*replacement.cast::<u8>().add(63), 0x37);
+        assert_eq!(*peer.cast::<u8>().add(63), 0x61);
+        assert_eq!(stats().unwrap().arena_count, initial.arena_count + 2);
+        vn_heap_free(peer);
+        assert_eq!(stats().unwrap().arena_count, initial.arena_count + 1);
+        let metadata = vn_heap_realloc(replacement, 64);
+        assert!(!metadata.is_null());
+        assert_eq!(*metadata.cast::<u8>().add(63), 0x37);
+        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        vn_heap_free(metadata);
+    }
+}
+#[test]
+fn half_quantum_dedicated_backing_is_page_rounded_and_retried_after_release_failure() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    let bytes = initial.warm_bytes / 2 + 76;
+    // SAFETY: the failed free leaves its original physical UID charged. Trim
+    // retries that owner without consuming the independent metadata object.
+    unsafe {
+        let payload = vn_heap_malloc(bytes);
+        let metadata = vn_heap_malloc(64);
+        assert!(!payload.is_null() && !metadata.is_null());
+        core::ptr::write_bytes(metadata, 0x61, 64);
+        let backing = (bytes + 8 + 4096).next_multiple_of(4096);
+        let before = stats().unwrap();
+        assert_eq!(before.cpu_committed, initial.cpu_committed + backing);
+        assert!(backing < initial.warm_bytes);
+        vn_mock_fail(0, 0, 1, 0);
+        vn_heap_free(payload);
+        assert_eq!(stats().unwrap().live_allocations, 1);
+        assert_eq!(stats().unwrap().cpu_committed, before.cpu_committed);
+        vn_mock_fail(0, 0, 0, 0);
+        assert_eq!(vn_heap_trim(), 1);
+        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
+        vn_heap_free(metadata);
+    }
+}
+#[test]
 fn large_transient_buffers_release_while_small_metadata_stays_live() {
     let _serial = SERIAL.lock().unwrap();
     let _process = Process::new();
@@ -164,27 +285,24 @@ fn realloc_class_change_failure_preserves_source_and_physical_commitment() {
         drop(ticket);
         let large = vn_heap_realloc(small, 2 << 20);
         assert!(!large.is_null());
-        let ordinary_owner = vn_heap_malloc(900_000);
-        assert!(!ordinary_owner.is_null());
         let before = stats().unwrap();
         let ticket = crate::memory::MainCommit::reserve(
             (before.main_limit - before.main_committed) as usize,
         )
         .unwrap();
         let occupied = stats().unwrap();
-        // The ordinary arena lacks this much contiguous space. Moving out of
-        // a dedicated arena must fail atomically while MAIN is fully admitted.
-        assert!(vn_heap_realloc(large, 512 * 1024).is_null());
+        // This pooled class has no arena yet. Moving out of a dedicated arena
+        // must fail atomically while MAIN is fully admitted.
+        assert!(vn_heap_realloc(large, 128 * 1024).is_null());
         assert_eq!(*large.cast::<u8>().add(63), 0x37);
         assert_eq!(stats().unwrap().cpu_committed, occupied.cpu_committed);
         assert_eq!(stats().unwrap().main_committed, occupied.main_committed);
         assert_eq!(stats().unwrap().live_allocations, occupied.live_allocations);
         drop(ticket);
-        let replacement = vn_heap_realloc(large, 512 * 1024);
+        let replacement = vn_heap_realloc(large, 128 * 1024);
         assert!(!replacement.is_null());
         assert_eq!(*replacement.cast::<u8>().add(63), 0x37);
         vn_heap_free(replacement);
-        vn_heap_free(ordinary_owner);
     }
     let end = stats().unwrap();
     assert_eq!(end.live_allocations, 0);
