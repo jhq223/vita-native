@@ -14,15 +14,15 @@ pub fn free_memory() -> Result<FreeMemory, MemoryError> {
     MemoryError::check("sceKernelGetFreeMemorySize", unsafe {
         vitasdk_sys::sceKernelGetFreeMemorySize(&mut info)
     })?;
-    let nonnegative = |value: i32| {
+    let nonnegative = |operation, value: i32| {
         u64::try_from(value).map_err(|_| MemoryError {
-            operation: "invalid kernel free memory size",
-            code: -1,
+            operation,
+            code: value,
         })
     };
     Ok(FreeMemory {
-        main_bytes: nonnegative(info.size_user)?,
-        cdram_bytes: nonnegative(info.size_cdram)?,
-        contiguous_bytes: nonnegative(info.size_phycont)?,
+        main_bytes: nonnegative("negative kernel free MAIN size", info.size_user)?,
+        cdram_bytes: nonnegative("negative kernel free CDRAM size", info.size_cdram)?,
+        contiguous_bytes: nonnegative("negative kernel free contiguous size", info.size_phycont)?,
     })
 }
