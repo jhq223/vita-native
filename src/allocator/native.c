@@ -1,6 +1,7 @@
 /* Process-wide C/newlib/Rust allocation. No callback into Rust or malloc here.
- * Each arena owns one kernel UID and one sceClibMspace. The outer kernel mutex
- * protects the fixed descriptor/index arrays and every mspace operation. */
+ * Each arena owns one kernel UID and one sceClibMspace. Objects whose backing
+ * exceeds QUANTUM own their arena exclusively; small metadata cannot pin it.
+ * The outer kernel mutex protects the descriptor/index arrays and mspaces. */
 #include <stdint.h>
 #include <stddef.h>
 #include <limits.h>
@@ -128,11 +129,15 @@ static void retry_retired(void) {
     for (uint32_t i = 0; i < ARENA_LIMIT; ++i)
         if (arenas[i].state == RETIRED) release_arena(&arenas[i]);
 }
-static Arena *new_arena(uint32_t request, uint32_t alignment, int warm) {
+static uint32_t arena_bytes(uint32_t request, uint32_t alignment) {
     uint64_t extent = (uint64_t)request + alignment + PAGE;
-    if (extent > UINT32_MAX - (PAGE - 1)) return NULL;
+    if (extent > UINT32_MAX - (PAGE - 1)) return 0;
     uint32_t bytes = ((uint32_t)extent + PAGE - 1) & ~(PAGE - 1);
-    if (bytes < QUANTUM) bytes = QUANTUM;
+    return bytes < QUANTUM ? QUANTUM : bytes;
+}
+static Arena *new_arena(uint32_t request, uint32_t alignment, int warm) {
+    uint32_t bytes = arena_bytes(request, alignment);
+    if (!bytes) return NULL;
     Arena *a = NULL;
     for (uint32_t i = 0; i < ARENA_LIMIT; ++i)
         if (!arenas[i].state) { a = &arenas[i]; break; }
@@ -203,12 +208,15 @@ static void *allocate_locked(uint32_t size, uint32_t alignment) {
     if (!size) size = 1; /* Preserve newlib minimum-object, including realloc(p,0). */
     if (!alignment_valid(alignment)) return NULL;
     if (alignment < 8) alignment = 8;
-    Arena *a = hint;
+    uint32_t bytes = arena_bytes(size, alignment);
+    if (!bytes) return NULL;
+    int ordinary = bytes == QUANTUM;
+    Arena *a = ordinary ? hint : NULL;
     void *p = a ? in_arena(a, alignment, size) : NULL;
-    if (!p) {
+    if (!p && ordinary) {
         for (uint32_t i = 0; i < ordered_count; ++i) {
             Arena *candidate = ordered[i];
-            if (candidate == a) continue;
+            if (candidate == a || candidate->bytes != QUANTUM) continue;
             p = in_arena(candidate, alignment, size);
             if (p) { a = candidate; break; }
         }
@@ -221,7 +229,7 @@ static void *allocate_locked(uint32_t size, uint32_t alignment) {
         if (!p) { release_arena(a); return NULL; }
     }
     ++a->live;
-    hint = a;
+    if (ordinary) hint = a;
     return p;
 }
 static void free_locked(Arena *a, void *p) {
@@ -258,7 +266,11 @@ void *vn_heap_realloc(void *p, uint32_t size) {
     if (!size) size = 1;
     if (lock_heap() < 0) return NULL;
     Arena *a = owner(p);
-    void *next = a ? sceClibMspaceRealloc(a->space, p, size) : NULL;
+    uint32_t bytes = arena_bytes(size, 8);
+    /* A large object shrinking into an ordinary request must move too: keeping
+     * a tiny object in the oversized arena would preserve lifetime pinning. */
+    int same_class = a && bytes && ((a->bytes == QUANTUM) == (bytes == QUANTUM));
+    void *next = same_class ? sceClibMspaceRealloc(a->space, p, size) : NULL;
     if (a && !next) {
         /* The old allocation stays live through both admission and allocation.
          * Copy/free happen only after a complete replacement has been obtained. */

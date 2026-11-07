@@ -1,6 +1,9 @@
 //! Growing process heap over independent system mspaces. Enabling the feature
 //! changes the executable's C/newlib/Rust allocation ABI. Retain the link anchor
 //! before CRT startup and configure capacity before graphics or session/media workers start.
+//! Objects requiring more backing than the ordinary arena size own a separate
+//! arena. Small objects cannot retain its tail; reallocations move across those
+//! lifetime classes while preserving the old object if replacement fails.
 
 /// Current ownership, including arena headers, rounding and failed releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

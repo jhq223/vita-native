@@ -40,6 +40,33 @@ impl Drop for Process {
     }
 }
 #[test]
+fn large_transient_buffers_release_while_small_metadata_stays_live() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // These payloads require more backing than the ordinary 1 MiB arena,
+    // including the exact-quantum request and the captured wire extent.
+    for bytes in [1 << 20, (1 << 20) + 76, 2 << 20] {
+        // SAFETY: each pointer is owned until its matching free. Metadata must
+        // outlive the transient payload without retaining its kernel block.
+        unsafe {
+            let payload = vn_heap_malloc(bytes);
+            assert!(!payload.is_null());
+            let metadata = vn_heap_malloc(64);
+            assert!(!metadata.is_null());
+            core::ptr::write_bytes(metadata, 0x61, 64);
+            vn_heap_free(payload);
+            let after_payload = stats().unwrap();
+            assert_eq!(after_payload.live_allocations, 1);
+            assert_eq!(after_payload.cpu_committed, initial.cpu_committed);
+            assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
+            vn_heap_free(metadata);
+        }
+    }
+    assert_eq!(stats().unwrap().live_allocations, 0);
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+}
+#[test]
 fn growth_alignment_realloc_and_gpu_share_actual_kernel_commitment() {
     let _serial = SERIAL.lock().unwrap();
     let _process = Process::new();
@@ -68,14 +95,149 @@ fn growth_alignment_realloc_and_gpu_share_actual_kernel_commitment() {
         assert!(failed.is_null());
         assert_eq!(*next.cast::<u8>().add(899_999), 0x37);
         drop(gpu_ticket);
-        assert_eq!(vn_heap_realloc(next, 0), next);
-        vn_heap_free(next);
+        let minimum = vn_heap_realloc(next, 0);
+        assert!(!minimum.is_null());
+        assert_eq!(*minimum.cast::<u8>(), 0x37);
+        vn_heap_free(minimum);
         vn_heap_free(zero);
     }
     let end = stats().unwrap();
     assert_eq!(end.cpu_committed, initial.cpu_committed);
     assert_eq!(end.main_committed, end.cpu_committed);
     assert_eq!(end.live_allocations, 0);
+}
+#[test]
+fn ordinary_allocations_share_arenas_and_realloc_moves_between_lifetime_classes() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // SAFETY: every successful realloc transfers its old pointer; failed
+    // replacements and the independent metadata owner remain live.
+    unsafe {
+        let small = vn_heap_malloc(64);
+        let metadata = vn_heap_malloc(96);
+        assert!(!small.is_null() && !metadata.is_null());
+        core::ptr::write_bytes(small, 0x37, 64);
+        core::ptr::write_bytes(metadata, 0x61, 96);
+        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(stats().unwrap().arena_count, initial.arena_count);
+        let large = vn_heap_realloc(small, (1 << 20) + 76);
+        assert!(!large.is_null());
+        assert_eq!(*large.cast::<u8>().add(63), 0x37);
+        let dedicated = stats().unwrap();
+        let shorter = vn_heap_realloc(large, 1 << 20);
+        assert!(!shorter.is_null());
+        assert_eq!(*shorter.cast::<u8>().add(63), 0x37);
+        assert_eq!(stats().unwrap().cpu_committed, dedicated.cpu_committed);
+        let ordinary = vn_heap_realloc(shorter, 32);
+        assert!(!ordinary.is_null());
+        assert_eq!(*ordinary.cast::<u8>().add(31), 0x37);
+        assert_eq!(*metadata.cast::<u8>().add(95), 0x61);
+        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        vn_heap_free(ordinary);
+        vn_heap_free(metadata);
+    }
+    assert_eq!(stats().unwrap().live_allocations, 0);
+}
+#[test]
+fn realloc_class_change_failure_preserves_source_and_physical_commitment() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // SAFETY: simulated GPU tickets only reserve admission, and neither failed
+    // realloc consumes its source. All retained data lies within its extent.
+    unsafe {
+        let small = vn_heap_malloc(64);
+        assert!(!small.is_null());
+        core::ptr::write_bytes(small, 0x37, 64);
+        let before = stats().unwrap();
+        let ticket = crate::memory::MainCommit::reserve(
+            (before.main_limit - before.main_committed) as usize,
+        )
+        .unwrap();
+        let occupied = stats().unwrap();
+        assert!(vn_heap_realloc(small, 2 << 20).is_null());
+        assert_eq!(*small.cast::<u8>().add(63), 0x37);
+        assert_eq!(stats().unwrap().cpu_committed, occupied.cpu_committed);
+        assert_eq!(stats().unwrap().main_committed, occupied.main_committed);
+        assert_eq!(stats().unwrap().live_allocations, occupied.live_allocations);
+        drop(ticket);
+        let large = vn_heap_realloc(small, 2 << 20);
+        assert!(!large.is_null());
+        let ordinary_owner = vn_heap_malloc(900_000);
+        assert!(!ordinary_owner.is_null());
+        let before = stats().unwrap();
+        let ticket = crate::memory::MainCommit::reserve(
+            (before.main_limit - before.main_committed) as usize,
+        )
+        .unwrap();
+        let occupied = stats().unwrap();
+        // The ordinary arena lacks this much contiguous space. Moving out of
+        // a dedicated arena must fail atomically while MAIN is fully admitted.
+        assert!(vn_heap_realloc(large, 512 * 1024).is_null());
+        assert_eq!(*large.cast::<u8>().add(63), 0x37);
+        assert_eq!(stats().unwrap().cpu_committed, occupied.cpu_committed);
+        assert_eq!(stats().unwrap().main_committed, occupied.main_committed);
+        assert_eq!(stats().unwrap().live_allocations, occupied.live_allocations);
+        drop(ticket);
+        let replacement = vn_heap_realloc(large, 512 * 1024);
+        assert!(!replacement.is_null());
+        assert_eq!(*replacement.cast::<u8>().add(63), 0x37);
+        vn_heap_free(replacement);
+        vn_heap_free(ordinary_owner);
+    }
+    let end = stats().unwrap();
+    assert_eq!(end.live_allocations, 0);
+    assert_eq!(end.cpu_committed, initial.cpu_committed);
+    assert_eq!(end.main_committed, initial.main_committed);
+}
+#[test]
+fn dedicated_release_failure_retains_only_its_own_uid_and_commitment() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // SAFETY: a failed physical release retains the dead arena's original UID;
+    // the ordinary metadata remains independently owned through retry.
+    unsafe {
+        let payload = vn_heap_malloc((1 << 20) + 76);
+        let metadata = vn_heap_malloc(64);
+        assert!(!payload.is_null() && !metadata.is_null());
+        core::ptr::write_bytes(metadata, 0x61, 64);
+        let before = stats().unwrap();
+        vn_mock_fail(0, 0, 1, 0);
+        vn_heap_free(payload);
+        let retired = stats().unwrap();
+        assert_eq!(retired.live_allocations, 1);
+        assert_eq!(retired.cpu_committed, before.cpu_committed);
+        assert_eq!(retired.main_committed, vn_mock_committed());
+        assert_eq!(retired.release_failures, before.release_failures + 1);
+        assert_eq!(retired.last_error, -44);
+        assert_eq!(vn_heap_trim(), 0);
+        assert_eq!(stats().unwrap().cpu_committed, before.cpu_committed);
+        vn_mock_fail(0, 0, 0, 0);
+        assert_eq!(vn_heap_trim(), 1);
+        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
+        vn_heap_free(metadata);
+    }
+    assert_eq!(stats().unwrap().live_allocations, 0);
+}
+#[test]
+fn alignment_backing_larger_than_the_quantum_is_also_exclusive() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // SAFETY: the allocation satisfies the requested power-of-two alignment,
+    // and its whole arena must return despite the independent small owner.
+    unsafe {
+        let aligned = vn_heap_memalign(1 << 20, 64);
+        let ordinary = vn_heap_malloc(64);
+        assert!(!aligned.is_null() && !ordinary.is_null());
+        assert_eq!(aligned as usize % (1 << 20), 0);
+        vn_heap_free(aligned);
+        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        vn_heap_free(ordinary);
+    }
 }
 #[test]
 fn rollback_retains_failed_release_uid_and_refunds_only_after_physical_free() {
