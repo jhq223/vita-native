@@ -1,10 +1,11 @@
 //! Growing process heap over independent system mspaces. Enabling the feature
 //! changes the executable's C/newlib/Rust allocation ABI. Retain the link anchor
 //! before CRT startup and configure capacity before graphics or session/media workers start.
-//! Pooled objects share arenas only within page-based power-of-two size classes.
+//! Pooled objects share arenas only within aligned power-of-two size classes.
 //! Footprints larger than half an ordinary arena own a page-rounded block, so
 //! metadata cannot pin transient payload storage. Reallocations move across
-//! classes while preserving the old object if replacement fails.
+//! classes while preserving the old object if replacement fails. Small-class
+//! pools grow from 64 KiB to the 1 MiB quantum; the bootstrap arena keeps 1 MiB.
 
 /// Current ownership, including arena headers, rounding and failed releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

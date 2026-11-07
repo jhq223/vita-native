@@ -2,6 +2,8 @@ use super::*;
 use core::ffi::c_void;
 use std::sync::Mutex;
 static SERIAL: Mutex<()> = Mutex::new(());
+const QUANTUM: u32 = 1024 * 1024;
+const SMALL_POOL: u32 = QUANTUM / 16;
 unsafe extern "C" {
     fn vn_heap_init() -> i32;
     fn vn_heap_shutdown();
@@ -13,6 +15,8 @@ unsafe extern "C" {
     fn vn_heap_trim() -> i32;
     fn vn_mock_fail(allocation: i32, address: i32, release: i32, mspace: i32);
     fn vn_mock_committed() -> u32;
+    fn vn_mock_allocations() -> u32;
+    fn vn_mock_releases() -> u32;
 }
 struct Process;
 impl Process {
@@ -44,9 +48,12 @@ fn subquantum_payload_arenas_release_while_metadata_stays_live() {
     let _serial = SERIAL.lock().unwrap();
     let _process = Process::new();
     let initial = stats().unwrap();
-    let quantum = initial.warm_bytes;
-    for bytes in [quantum / 2 + 76, quantum / 4 + 76, quantum / 8 + 76] {
-        let count = quantum / bytes + 1;
+    // Fix these at the real failing sizes, independently of pool/backing policy.
+    let anchor = unsafe { vn_heap_malloc(64) };
+    assert!(!anchor.is_null());
+    let metadata_backing = stats().unwrap();
+    for bytes in [524_364, QUANTUM / 4 + 76, QUANTUM / 8 + 76, 2048 + 76] {
+        let count = QUANTUM / bytes + 1;
         let mut payloads = Vec::new();
         let mut metadata = Vec::new();
         // SAFETY: each pair owns distinct native allocations. Keep all small
@@ -64,9 +71,9 @@ fn subquantum_payload_arenas_release_while_metadata_stays_live() {
                 vn_heap_free(payload);
             }
             let retained = stats().unwrap();
-            assert_eq!(retained.live_allocations, count);
+            assert_eq!(retained.live_allocations, count + 1);
             assert_eq!(
-                retained.cpu_committed, initial.cpu_committed,
+                retained.cpu_committed, metadata_backing.cpu_committed,
                 "payload bytes={bytes}"
             );
             for header in metadata {
@@ -75,7 +82,9 @@ fn subquantum_payload_arenas_release_while_metadata_stays_live() {
             }
         }
     }
+    unsafe { vn_heap_free(anchor) };
     assert_eq!(stats().unwrap().live_allocations, 0);
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
 }
 #[test]
 fn pooled_payloads_reuse_their_class_without_retaining_other_classes() {
@@ -88,21 +97,66 @@ fn pooled_payloads_reuse_their_class_without_retaining_other_classes() {
         let metadata = vn_heap_malloc(64);
         assert!(!metadata.is_null());
         core::ptr::write_bytes(metadata, 0x61, 64);
+        let metadata_backing = stats().unwrap();
         for bytes in [8 * 1024, 32 * 1024, 128 * 1024, 256 * 1024] {
             let first = vn_heap_malloc(bytes);
             assert!(!first.is_null());
             let first_backing = stats().unwrap();
-            assert_eq!(first_backing.arena_count, initial.arena_count + 1);
+            assert_eq!(first_backing.arena_count, metadata_backing.arena_count + 1);
             let second = vn_heap_malloc(bytes);
             assert!(!second.is_null());
             assert_eq!(stats().unwrap().cpu_committed, first_backing.cpu_committed);
             vn_heap_free(first);
             assert_eq!(stats().unwrap().cpu_committed, first_backing.cpu_committed);
             vn_heap_free(second);
-            assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+            assert_eq!(
+                stats().unwrap().cpu_committed,
+                metadata_backing.cpu_committed
+            );
             assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
         }
         vn_heap_free(metadata);
+    }
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+}
+#[test]
+fn small_object_classes_amortize_kernel_calls_and_release_their_backing() {
+    let _serial = SERIAL.lock().unwrap();
+    let _process = Process::new();
+    let initial = stats().unwrap();
+    // SAFETY: eight live objects per class fit one pool. Kernel call counters
+    // are observed under SERIAL, after all concurrent heap workers have ended.
+    unsafe {
+        let allocations = vn_mock_allocations();
+        let releases = vn_mock_releases();
+        let mut objects = Vec::new();
+        for bytes in [1, 17, 33, 65, 129, 257, 513, 1025, 2049] {
+            for _ in 0..8 {
+                let object = vn_heap_malloc(bytes);
+                assert!(!object.is_null());
+                core::ptr::write_bytes(object, 0x61, bytes as usize);
+                objects.push((object, bytes));
+            }
+        }
+        let held = stats().unwrap();
+        assert_eq!(held.live_allocations, 72);
+        assert_eq!(held.arena_count, initial.arena_count + 8);
+        assert_eq!(held.cpu_committed, initial.cpu_committed + 8 * SMALL_POOL);
+        assert_eq!(vn_mock_allocations() - allocations, 8);
+        assert_eq!(vn_mock_releases() - releases, 0);
+        for (object, bytes) in objects {
+            assert_eq!(*object.cast::<u8>().add(bytes as usize - 1), 0x61);
+            vn_heap_free(object);
+        }
+        assert_eq!(vn_mock_releases() - releases, 8);
+        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        println!(
+            "small classes: objects=72 committed={} extra={} alloc_calls={} free_calls={}",
+            held.cpu_committed,
+            held.cpu_committed - initial.cpu_committed,
+            vn_mock_allocations() - allocations,
+            vn_mock_releases() - releases
+        );
     }
 }
 #[test]
@@ -128,43 +182,59 @@ fn realloc_between_pooled_classes_preserves_peers_and_releases_old_backing() {
         let metadata = vn_heap_realloc(replacement, 64);
         assert!(!metadata.is_null());
         assert_eq!(*metadata.cast::<u8>().add(63), 0x37);
-        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(
+            stats().unwrap().cpu_committed,
+            initial.cpu_committed + SMALL_POOL
+        );
         vn_heap_free(metadata);
     }
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
 }
 #[test]
 fn half_quantum_dedicated_backing_is_page_rounded_and_retried_after_release_failure() {
     let _serial = SERIAL.lock().unwrap();
     let _process = Process::new();
     let initial = stats().unwrap();
-    let bytes = initial.warm_bytes / 2 + 76;
+    let bytes = 524_364;
     // SAFETY: the failed free leaves its original physical UID charged. Trim
     // retries that owner without consuming the independent metadata object.
     unsafe {
-        let payload = vn_heap_malloc(bytes);
         let metadata = vn_heap_malloc(64);
-        assert!(!payload.is_null() && !metadata.is_null());
+        assert!(!metadata.is_null());
+        let metadata_backing = stats().unwrap();
+        let payload = vn_heap_malloc(bytes);
+        assert!(!payload.is_null());
         core::ptr::write_bytes(metadata, 0x61, 64);
         let backing = (bytes + 8 + 4096).next_multiple_of(4096);
         let before = stats().unwrap();
-        assert_eq!(before.cpu_committed, initial.cpu_committed + backing);
-        assert!(backing < initial.warm_bytes);
+        assert_eq!(
+            before.cpu_committed,
+            metadata_backing.cpu_committed + backing
+        );
+        assert!(backing < QUANTUM);
         vn_mock_fail(0, 0, 1, 0);
         vn_heap_free(payload);
         assert_eq!(stats().unwrap().live_allocations, 1);
         assert_eq!(stats().unwrap().cpu_committed, before.cpu_committed);
         vn_mock_fail(0, 0, 0, 0);
         assert_eq!(vn_heap_trim(), 1);
-        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(
+            stats().unwrap().cpu_committed,
+            metadata_backing.cpu_committed
+        );
         assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
         vn_heap_free(metadata);
     }
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
 }
 #[test]
 fn large_transient_buffers_release_while_small_metadata_stays_live() {
     let _serial = SERIAL.lock().unwrap();
     let _process = Process::new();
     let initial = stats().unwrap();
+    let anchor = unsafe { vn_heap_malloc(64) };
+    assert!(!anchor.is_null());
+    let metadata_backing = stats().unwrap();
     // These payloads require more backing than the ordinary 1 MiB arena,
     // including the exact-quantum request and the captured wire extent.
     for bytes in [1 << 20, (1 << 20) + 76, 2 << 20] {
@@ -178,12 +248,13 @@ fn large_transient_buffers_release_while_small_metadata_stays_live() {
             core::ptr::write_bytes(metadata, 0x61, 64);
             vn_heap_free(payload);
             let after_payload = stats().unwrap();
-            assert_eq!(after_payload.live_allocations, 1);
-            assert_eq!(after_payload.cpu_committed, initial.cpu_committed);
+            assert_eq!(after_payload.live_allocations, 2);
+            assert_eq!(after_payload.cpu_committed, metadata_backing.cpu_committed);
             assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
             vn_heap_free(metadata);
         }
     }
+    unsafe { vn_heap_free(anchor) };
     assert_eq!(stats().unwrap().live_allocations, 0);
     assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
 }
@@ -236,12 +307,17 @@ fn ordinary_allocations_share_arenas_and_realloc_moves_between_lifetime_classes(
     // replacements and the independent metadata owner remain live.
     unsafe {
         let small = vn_heap_malloc(64);
+        assert!(!small.is_null());
+        let ordinary_backing = stats().unwrap();
         let metadata = vn_heap_malloc(96);
-        assert!(!small.is_null() && !metadata.is_null());
+        assert!(!metadata.is_null());
         core::ptr::write_bytes(small, 0x37, 64);
         core::ptr::write_bytes(metadata, 0x61, 96);
-        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
-        assert_eq!(stats().unwrap().arena_count, initial.arena_count);
+        assert_eq!(
+            stats().unwrap().cpu_committed,
+            ordinary_backing.cpu_committed
+        );
+        assert_eq!(stats().unwrap().arena_count, ordinary_backing.arena_count);
         let large = vn_heap_realloc(small, (1 << 20) + 76);
         assert!(!large.is_null());
         assert_eq!(*large.cast::<u8>().add(63), 0x37);
@@ -250,15 +326,19 @@ fn ordinary_allocations_share_arenas_and_realloc_moves_between_lifetime_classes(
         assert!(!shorter.is_null());
         assert_eq!(*shorter.cast::<u8>().add(63), 0x37);
         assert_eq!(stats().unwrap().cpu_committed, dedicated.cpu_committed);
-        let ordinary = vn_heap_realloc(shorter, 32);
+        let ordinary = vn_heap_realloc(shorter, 64);
         assert!(!ordinary.is_null());
-        assert_eq!(*ordinary.cast::<u8>().add(31), 0x37);
+        assert_eq!(*ordinary.cast::<u8>().add(63), 0x37);
         assert_eq!(*metadata.cast::<u8>().add(95), 0x61);
-        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(
+            stats().unwrap().cpu_committed,
+            ordinary_backing.cpu_committed
+        );
         vn_heap_free(ordinary);
         vn_heap_free(metadata);
     }
     assert_eq!(stats().unwrap().live_allocations, 0);
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
 }
 #[test]
 fn realloc_class_change_failure_preserves_source_and_physical_commitment() {
@@ -317,9 +397,11 @@ fn dedicated_release_failure_retains_only_its_own_uid_and_commitment() {
     // SAFETY: a failed physical release retains the dead arena's original UID;
     // the ordinary metadata remains independently owned through retry.
     unsafe {
-        let payload = vn_heap_malloc((1 << 20) + 76);
         let metadata = vn_heap_malloc(64);
-        assert!(!payload.is_null() && !metadata.is_null());
+        assert!(!metadata.is_null());
+        let metadata_backing = stats().unwrap();
+        let payload = vn_heap_malloc((1 << 20) + 76);
+        assert!(!payload.is_null());
         core::ptr::write_bytes(metadata, 0x61, 64);
         let before = stats().unwrap();
         vn_mock_fail(0, 0, 1, 0);
@@ -334,11 +416,15 @@ fn dedicated_release_failure_retains_only_its_own_uid_and_commitment() {
         assert_eq!(stats().unwrap().cpu_committed, before.cpu_committed);
         vn_mock_fail(0, 0, 0, 0);
         assert_eq!(vn_heap_trim(), 1);
-        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(
+            stats().unwrap().cpu_committed,
+            metadata_backing.cpu_committed
+        );
         assert_eq!(*metadata.cast::<u8>().add(63), 0x61);
         vn_heap_free(metadata);
     }
     assert_eq!(stats().unwrap().live_allocations, 0);
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
 }
 #[test]
 fn alignment_backing_larger_than_the_quantum_is_also_exclusive() {
@@ -348,14 +434,20 @@ fn alignment_backing_larger_than_the_quantum_is_also_exclusive() {
     // SAFETY: the allocation satisfies the requested power-of-two alignment,
     // and its whole arena must return despite the independent small owner.
     unsafe {
-        let aligned = vn_heap_memalign(1 << 20, 64);
         let ordinary = vn_heap_malloc(64);
-        assert!(!aligned.is_null() && !ordinary.is_null());
+        assert!(!ordinary.is_null());
+        let ordinary_backing = stats().unwrap();
+        let aligned = vn_heap_memalign(1 << 20, 64);
+        assert!(!aligned.is_null());
         assert_eq!(aligned as usize % (1 << 20), 0);
         vn_heap_free(aligned);
-        assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
+        assert_eq!(
+            stats().unwrap().cpu_committed,
+            ordinary_backing.cpu_committed
+        );
         vn_heap_free(ordinary);
     }
+    assert_eq!(stats().unwrap().cpu_committed, initial.cpu_committed);
 }
 #[test]
 fn rollback_retains_failed_release_uid_and_refunds_only_after_physical_free() {

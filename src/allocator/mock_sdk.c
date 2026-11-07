@@ -10,11 +10,14 @@ typedef struct { uint32_t capacity, cursor, live; } Space;
 typedef struct { uint32_t size, live; } Allocation;
 static Block blocks[MOCK_BLOCKS];
 static uint32_t used;
+static uint32_t allocations, releases;
 static int fail_alloc, fail_base, fail_free, fail_space;
 void vn_mock_fail(int allocation, int address, int release, int mspace) {
     fail_alloc = allocation; fail_base = address; fail_free = release; fail_space = mspace;
 }
 uint32_t vn_mock_committed(void) { return used; }
+uint32_t vn_mock_allocations(void) { return allocations; }
+uint32_t vn_mock_releases(void) { return releases; }
 int sceKernelCreateLwMutex(SceKernelLwMutexWork *m, const char *n, int a, int c, void *o) {
     (void)n; (void)a; (void)c; (void)o;
 #ifdef _WIN32
@@ -53,6 +56,7 @@ int sceKernelDeleteLwMutex(SceKernelLwMutexWork *m) {
 }
 int sceKernelAllocMemBlock(const char *name, int type, uint32_t bytes, void *opt) {
     (void)name; (void)type; (void)opt;
+    ++allocations;
     if (fail_alloc || bytes > MOCK_CAPACITY - used) return -41;
     for (int i = 0; i < MOCK_BLOCKS; ++i) if (!blocks[i].base) {
         void *p = malloc(bytes);
@@ -66,6 +70,7 @@ int sceKernelGetMemBlockBase(int uid, void **base) {
     *base = blocks[uid - 1].base; return 0;
 }
 int sceKernelFreeMemBlock(int uid) {
+    ++releases;
     if (fail_free) return -44;
     Block *b = &blocks[uid - 1];
     if (!b->base) return -45;

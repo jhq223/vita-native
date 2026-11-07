@@ -1,6 +1,6 @@
 /* Process-wide C/newlib/Rust allocation. No callback into Rust or malloc here.
  * Each arena owns one kernel UID and one sceClibMspace. Pooled objects share
- * only a power-of-two size class; objects larger than half a pool own a block.
+ * only a power-of-two size class; footprints above QUANTUM/2 own a block.
  * The outer kernel mutex protects the descriptor/index arrays and mspaces. */
 #include <stdint.h>
 #include <stddef.h>
@@ -14,13 +14,19 @@
 #include <psp2/kernel/threadmgr.h>
 #endif
 
-#define ARENA_LIMIT 2048
 #define QUANTUM (1024u * 1024u)
 #define PAGE 4096u
+#define MIN_ALIGNMENT 8u
+#define MIN_CLASS (2u * MIN_ALIGNMENT)
+#define POOL_OBJECTS 16u
+#define POOL_MIN_BYTES (QUANTUM / POOL_OBJECTS)
+/* Every owned block charges at least POOL_MIN_BYTES to the uint32 MAIN ledger.
+ * Size the fixed index for that whole domain, rather than an application quota. */
+#define ARENA_LIMIT (UINT32_MAX / POOL_MIN_BYTES)
 #define READY 1
 #define RETIRED 2
-enum { POOL_CLASSES = 8, DEDICATED = POOL_CLASSES };
-_Static_assert((PAGE << (POOL_CLASSES - 1)) == QUANTUM / 2, "page-to-half-quantum classes");
+enum { POOL_CLASSES = 16, DEDICATED = POOL_CLASSES };
+_Static_assert((MIN_CLASS << (POOL_CLASSES - 1)) == QUANTUM / 2, "object-to-half-quantum classes");
 
 typedef struct Arena {
     void *base;
@@ -37,7 +43,7 @@ typedef struct HeapStats {
 static SceKernelLwMutexWork heap_mutex;
 static Arena arenas[ARENA_LIMIT];
 static Arena *ordered[ARENA_LIMIT], *hints[POOL_CLASSES];
-static uint32_t ordered_count, cpu_committed, cpu_peak, arena_count;
+static uint32_t ordered_count, arena_slots, cpu_committed, cpu_peak, arena_count;
 static uint32_t release_failures;
 static int initialized;
 static _Atomic(int32_t) last_error;
@@ -126,10 +132,11 @@ static int release_arena(Arena *a) {
     --arena_count;
     a->state = 0;
     a->base = NULL;
+    while (arena_slots && !arenas[arena_slots - 1].state) --arena_slots;
     return 1;
 }
 static void retry_retired(void) {
-    for (uint32_t i = 0; i < ARENA_LIMIT; ++i)
+    for (uint32_t i = 0; i < arena_slots; ++i)
         if (arenas[i].state == RETIRED) release_arena(&arenas[i]);
 }
 static uint32_t arena_bytes(uint32_t request, uint32_t alignment) {
@@ -140,24 +147,36 @@ static uint32_t arena_bytes(uint32_t request, uint32_t alignment) {
 }
 static uint32_t size_class(uint32_t request, uint32_t alignment) {
     /* Adjacent powers of two keep payloads with comparable footprints in one
-     * pool. Above half a pool, even two such objects cannot share its backing. */
+     * pool. Above QUANTUM/2, two objects cannot share the largest pool backing. */
     uint64_t footprint = (uint64_t)request + alignment;
-    uint32_t maximum = PAGE;
+    uint32_t maximum = MIN_CLASS;
     for (uint32_t group = 0; group < POOL_CLASSES; ++group, maximum <<= 1)
         if (footprint <= maximum) return group;
     return DEDICATED;
 }
+static uint32_t pool_bytes(uint32_t group) {
+    /* Amortize native calls over comparable objects without paying QUANTUM
+     * for each active small class. This target never limits object counts. */
+    uint32_t bytes = (MIN_CLASS << group) * POOL_OBJECTS;
+    if (bytes < POOL_MIN_BYTES) return POOL_MIN_BYTES;
+    return bytes > QUANTUM ? QUANTUM : bytes;
+}
 static Arena *new_arena(uint32_t request, uint32_t alignment, uint32_t group, int warm) {
     uint32_t bytes = arena_bytes(request, alignment);
     if (!bytes) return NULL;
-    if (group != DEDICATED && bytes < QUANTUM) bytes = QUANTUM;
+    if (group != DEDICATED) {
+        uint32_t pooled = warm ? QUANTUM : pool_bytes(group);
+        if (bytes < pooled) bytes = pooled;
+    }
     Arena *a = NULL;
-    for (uint32_t i = 0; i < ARENA_LIMIT; ++i)
+    for (uint32_t i = 0; i < arena_slots; ++i)
         if (!arenas[i].state) { a = &arenas[i]; break; }
+    if (!a && arena_slots < ARENA_LIMIT) a = &arenas[arena_slots];
     if (!a || !vn_main_reserve(bytes)) return NULL;
     int uid = sceKernelAllocMemBlock("process-heap", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_RW,
         bytes, NULL);
     if (uid < 0) { last_error = uid; vn_main_refund(bytes); return NULL; }
+    if (a == &arenas[arena_slots]) ++arena_slots;
     *a = (Arena){ .bytes = bytes, .size_class = group,
         .uid = uid, .state = RETIRED, .warm = warm };
     ++arena_count;
@@ -205,7 +224,7 @@ int vn_heap_configure(void) {
 void vn_heap_shutdown(void) {
     if (!initialized) return;
     if (lock_heap() < 0) return;
-    for (uint32_t i = 0; i < ARENA_LIMIT; ++i)
+    for (uint32_t i = 0; i < arena_slots; ++i)
         if (arenas[i].state) release_arena(&arenas[i]);
     unlock_heap();
     sceKernelDeleteLwMutex(&heap_mutex);
@@ -221,7 +240,7 @@ static void *in_arena(Arena *a, uint32_t alignment, uint32_t size) {
 static void *allocate_locked(uint32_t size, uint32_t alignment) {
     if (!size) size = 1; /* Preserve newlib minimum-object, including realloc(p,0). */
     if (!alignment_valid(alignment)) return NULL;
-    if (alignment < 8) alignment = 8;
+    if (alignment < MIN_ALIGNMENT) alignment = MIN_ALIGNMENT;
     uint32_t bytes = arena_bytes(size, alignment);
     if (!bytes) return NULL;
     uint32_t group = size_class(size, alignment);
@@ -319,7 +338,7 @@ int vn_heap_stats(HeapStats *out) {
     int locked = lock_heap();
     if (locked < 0) return locked;
     uint32_t live = 0, warm = 0, in_use = 0;
-    for (uint32_t i = 0; i < ARENA_LIMIT; ++i) if (arenas[i].state) {
+    for (uint32_t i = 0; i < arena_slots; ++i) if (arenas[i].state) {
         live += arenas[i].live;
         if (arenas[i].warm) warm += arenas[i].bytes;
         if (arenas[i].state == READY) {
