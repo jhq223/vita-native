@@ -276,7 +276,7 @@ impl Context {
                 super::TextureMemory::Main => &self.0.core.main_textures,
             }
         };
-        let allocation = arena.alloc(l.bytes, 256)?;
+        let allocation = self.resource(|| arena.alloc(l.bytes, 256))?;
         let mut raw = unsafe { core::mem::zeroed() };
         let result = unsafe {
             if format.compressed() {
@@ -610,11 +610,12 @@ impl Context {
             return Ok(());
         }
         self.admit_staging(stage_stride * size[1] as usize)?;
-        let stage = self
-            .0
-            .core
-            .buffers
-            .upload(stage_stride * size[1] as usize, 16)?;
+        let stage = self.resource(|| {
+            self.0
+                .core
+                .buffers
+                .upload(stage_stride * size[1] as usize, 16)
+        })?;
         for y in 0..size[1] as usize {
             stage.write(y * stage_stride, &data[y * stride..y * stride + row]);
         }
@@ -767,14 +768,18 @@ impl Context {
             return Err(Error::Invalid("depth initialization (0..1)"));
         }
         let layout = depth_stencil_layout(size)?;
-        let d = self.0.core.pixels.alloc(
-            layout.depth_bytes,
-            SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT as usize,
-        )?;
-        let s = self.0.core.pixels.alloc(
-            layout.stencil_bytes,
-            SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT as usize,
-        )?;
+        let d = self.resource(|| {
+            self.0.core.pixels.alloc(
+                layout.depth_bytes,
+                SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT as usize,
+            )
+        })?;
+        let s = self.resource(|| {
+            self.0.core.pixels.alloc(
+                layout.stencil_bytes,
+                SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT as usize,
+            )
+        })?;
         // SAFETY: fresh, exclusively owned mapped allocations cover every sample.
         unsafe {
             core::slice::from_raw_parts_mut(d.ptr().cast::<f32>(), layout.depth_bytes / 4)
@@ -901,10 +906,11 @@ impl Context {
             .target_footprint(t.size(), target_format)?
             .render_target_driver_bytes
             .unwrap();
-        let target =
+        let target = self.resource(|| {
             super::render_targets::Pool::get_or_create(&self.0.targets, t.size(), bytes, |size| {
                 RenderTarget::new(&self.0.core, size)
-            })?;
+            })
+        })?;
         let mut surface = unsafe { core::mem::zeroed() };
         sdk("sceGxmColorSurfaceInit", unsafe {
             sceGxmColorSurfaceInit(
@@ -970,11 +976,12 @@ impl Context {
         {
             return Err(Error::Invalid("vertex layout"));
         }
-        let allocation = self
-            .0
-            .core
-            .buffers
-            .alloc(core::mem::size_of_val(data).max(4), 16)?;
+        let allocation = self.resource(|| {
+            self.0
+                .core
+                .buffers
+                .alloc(core::mem::size_of_val(data).max(4), 16)
+        })?;
         allocation.write(0, bytes(data));
         Ok(VertexBuffer {
             allocation,
@@ -992,7 +999,7 @@ impl Context {
         maximum: u32,
     ) -> Result<IndexBuffer> {
         self.check("index creation")?;
-        let allocation = self.0.core.buffers.alloc(data.len().max(4), 4)?;
+        let allocation = self.resource(|| self.0.core.buffers.alloc(data.len().max(4), 4))?;
         allocation.write(0, data);
         Ok(IndexBuffer {
             allocation,

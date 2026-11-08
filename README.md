@@ -70,9 +70,13 @@ for that capacity. Arena separation controls lifetime and fragmentation; active 
 physical capacity and idle retention values set soft cache targets.
 Every rounded block holds its charge until successful physical release. Pressure
 reclaims only idle owners in the requested domain, then retries after real release.
-Kernel page exhaustion reports the rounded request, managed commitment, kernel
-free bytes when available, and the original SDK code. Applications can release
-rebuildable caches and retry; submitted owners remain leased through completion.
+Physical allocation exhaustion during resource construction submits an open scene,
+observes completed notifications, and waits for a pending GPU submission before
+retrying the unsubmitted allocation. Submitted owners remain leased until their
+actual completion; draws and transfers are submitted once. If no submission can
+retire, the error reports the rounded request, managed commitment, kernel free
+bytes when available, and the original SDK code. Applications can release
+rebuildable caches and retry.
 The optional caller MAIN budget can impose an additional application quota.
 `Context::memory_state` reads physical commitment counters in constant time.
 

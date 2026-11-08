@@ -6,11 +6,15 @@
 //!
 //! Scenes retain referenced allocations until fragment completion. Display scanout
 //! holds separate leases. `finish`, `reset` and `close` drain submitted work.
+//! Resource construction under physical memory pressure submits open scene work
+//! and retires completed GPU leases before retrying the unsubmitted allocation.
 #![deny(missing_docs)]
 #[cfg(any(target_os = "vita", test))]
 mod bindings;
 #[cfg(any(target_os = "vita", test))]
 mod completion;
+#[cfg(any(target_os = "vita", test))]
+mod construction;
 mod depth_io;
 #[cfg(target_os = "vita")]
 mod depth_view;

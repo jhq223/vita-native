@@ -383,7 +383,7 @@ impl Context {
             let mut identity = self.0.identity.borrow_mut();
             let count = (d.range.end.max(1024) as usize).next_power_of_two();
             if identity.as_ref().is_none_or(|a| a.len() < count * 4) {
-                let a = self.0.core.buffers.alloc(count * 4, 4)?;
+                let a = self.resource(|| self.0.core.buffers.alloc(count * 4, 4))?;
                 let words =
                     unsafe { core::slice::from_raw_parts_mut(a.ptr().cast::<u32>(), count) };
                 for (i, w) in words.iter_mut().enumerate() {

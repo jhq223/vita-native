@@ -78,12 +78,14 @@ impl Context {
             TargetFormat::Rgba8,
             TargetStorage::Linear,
         )?;
-        let target = Pool::get_or_create_macrotile(
-            &self.0.targets,
-            layout,
-            footprint.render_target_driver_bytes.unwrap(),
-            || RenderTarget::macrotile(&self.0.core, layout),
-        )?;
+        let target = self.resource(|| {
+            Pool::get_or_create_macrotile(
+                &self.0.targets,
+                layout,
+                footprint.render_target_driver_bytes.unwrap(),
+                || RenderTarget::macrotile(&self.0.core, layout),
+            )
+        })?;
         let stride = footprint.texture.row_stride_bytes as usize;
         let mut cells = Vec::with_capacity(sizes.len());
         for (index, &size) in sizes.iter().enumerate() {

@@ -15,6 +15,14 @@ pub(super) enum Domain {
     Cdram,
 }
 
+pub(super) fn exhausted(domain: Domain, code: i32) -> bool {
+    match code as u32 {
+        0x80024302 | 0x80024303 => true,
+        0x80024309 => domain == Domain::Cdram,
+        _ => false,
+    }
+}
+
 pub(super) trait IdlePool {
     /// Release exclusively cached owners and return their physical capacity.
     fn release_idle(&self) -> u64;
@@ -202,18 +210,13 @@ impl Pressure {
         mut allocate: impl FnMut() -> i32,
     ) -> Result<i32> {
         let mut code = allocate();
-        let exhausted = |code: i32| match code as u32 {
-            0x80024302 | 0x80024303 => true,
-            0x80024309 => domain == Domain::Cdram,
-            _ => false,
-        };
-        if exhausted(code) && self.reclaim(domain, fault)? > 0 {
+        if exhausted(domain, code) && self.reclaim(domain, fault)? > 0 {
             code = allocate();
         }
         if code >= 0 {
             return Ok(code);
         }
-        if !exhausted(code) {
+        if !exhausted(domain, code) {
             return Err(Error::Sdk("sceKernelAllocMemBlock", code));
         }
         #[cfg(target_os = "vita")]

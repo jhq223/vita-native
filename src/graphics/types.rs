@@ -216,6 +216,8 @@ pub struct SubmissionTiming {
     pub upload_capacity_wait: NativeCallTiming,
     /// Explicit notification wait for resource readers before CPU replacement/capture.
     pub resource_replacement_wait: NativeCallTiming,
+    /// Explicit notification wait after a resource construction exhausts physical memory.
+    pub allocation_pressure_wait: NativeCallTiming,
     /// CPU wall span validating/planning/coalescing one depth-copy batch.
     pub depth_copy_plan: NativeCallTiming,
     /// Actual RAW32 depth TransferCopy SDK calls and their CPU wall spans.

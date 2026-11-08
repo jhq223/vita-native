@@ -599,6 +599,39 @@ impl Context {
     pub(super) fn poll_state(&self, s: &mut State) -> Result<()> {
         super::completion::collect(&mut s.flights, &mut s.free, || self.0.core.fault.check())
     }
+    pub(super) fn resource<T>(&self, construct: impl FnMut() -> Result<T>) -> Result<T> {
+        super::construction::resource(
+            construct,
+            || self.check("resource allocation"),
+            || self.retire_for_allocation(),
+        )
+    }
+    fn retire_for_allocation(&self) -> Result<bool> {
+        let mut state = self.0.state.borrow_mut();
+        self.end_scene(&mut state)?;
+        let pending = state.flights.len();
+        self.poll_state(&mut state)?;
+        if state.flights.len() < pending {
+            return Ok(true);
+        }
+        let Some(flight) = state.flights.front() else {
+            return Ok(false);
+        };
+        let notification = SceGxmNotification {
+            address: flight.token.address,
+            value: flight.token.value,
+        };
+        self.command(
+            "sceGxmNotificationWait(allocation pressure)",
+            self.0
+                .timing
+                .measure(super::timing::Call::AllocationPressureWait, || unsafe {
+                    sceGxmNotificationWait(&notification)
+                }),
+        )?;
+        self.poll_state(&mut state)?;
+        Ok(state.flights.len() < pending)
+    }
     pub(super) fn reserve_slot(&self, s: &mut State) -> Result<(usize, SceGxmNotification)> {
         self.check("notification admission")?;
         self.poll_state(s)?;
