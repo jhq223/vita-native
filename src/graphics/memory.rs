@@ -157,8 +157,82 @@ enum Storage {
     Arena(Rc<Block>),
     // Read-only strided views retain the parent allocation, not another arena span.
     Alias(Allocation),
+    External(Rc<External>),
     #[cfg(feature = "video")]
     Video(Rc<super::video::Import>),
+}
+
+/// An immutable producer generation held alive by the CPU and GPU readers.
+#[derive(Clone)]
+pub struct SampledMemory(pub(super) std::sync::Arc<SampledMemoryInner>);
+
+pub(super) struct SampledMemoryInner {
+    pub(super) base: usize,
+    pub(super) capacity: u32,
+    _owner: Box<dyn Send + Sync>,
+}
+
+impl SampledMemory {
+    /// Retain an externally owned range of native MAIN memory.
+    ///
+    /// # Safety
+    /// The base and capacity must describe page-aligned GPU-mappable MAIN
+    /// memory. The owner must reserve those pages exclusively for this
+    /// generation, keeping the sampled bytes immutable until it drops.
+    pub unsafe fn new(base: usize, capacity: u32, owner: Box<dyn Send + Sync>) -> Result<Self> {
+        if base == 0
+            || capacity == 0
+            || (base | capacity as usize) & 4095 != 0
+            || base.checked_add(capacity as usize).is_none()
+        {
+            return Err(super::Error::Invalid("sampled memory extent"));
+        }
+        Ok(Self(std::sync::Arc::new(SampledMemoryInner {
+            base,
+            capacity,
+            _owner: owner,
+        })))
+    }
+}
+
+pub(super) struct External {
+    fault: Fault,
+    memory: std::mem::ManuallyDrop<SampledMemory>,
+}
+
+impl External {
+    pub(super) fn matches(&self, memory: &SampledMemory) -> bool {
+        std::sync::Arc::ptr_eq(&self.memory.0, &memory.0)
+    }
+
+    pub(super) fn map(memory: &SampledMemory, fault: &Fault) -> Result<Rc<Self>> {
+        sdk("map sampled memory", unsafe {
+            sceGxmMapMemory(
+                memory.0.base as *mut _,
+                memory.0.capacity,
+                SCE_GXM_MEMORY_ATTRIB_READ,
+            )
+        })?;
+        Ok(Rc::new(Self {
+            fault: fault.clone(),
+            memory: std::mem::ManuallyDrop::new(memory.clone()),
+        }))
+    }
+}
+
+impl Drop for External {
+    fn drop(&mut self) {
+        if self.fault.get().is_none()
+            && self
+                .fault
+                .command("unmap sampled memory", unsafe {
+                    sceGxmUnmapMemory(self.memory.0.base as *mut _)
+                })
+                .is_ok()
+        {
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.memory) };
+        }
+    }
 }
 struct AllocationInner {
     storage: Storage,
@@ -169,6 +243,7 @@ impl Drop for AllocationInner {
         match &self.storage {
             Storage::Arena(block) => block.free.borrow_mut().release(self.range.clone()),
             Storage::Alias(_) => {}
+            Storage::External(_) => {}
             #[cfg(feature = "video")]
             Storage::Video(_) => {}
         }
@@ -181,6 +256,7 @@ impl Allocation {
         let base = match &self.0.storage {
             Storage::Arena(block) => block.base as usize,
             Storage::Alias(parent) => parent.ptr() as usize,
+            Storage::External(external) => external.memory.0.base,
             #[cfg(feature = "video")]
             Storage::Video(import) => import.pointer(),
         };
@@ -197,6 +273,12 @@ impl Allocation {
             storage: Storage::Alias(self.clone()),
             range,
         })))
+    }
+    pub(super) fn external(memory: Rc<External>, range: Range<usize>) -> Self {
+        Self(Rc::new(AllocationInner {
+            storage: Storage::External(memory),
+            range,
+        }))
     }
     #[cfg(feature = "video")]
     pub fn video(import: Rc<super::video::Import>, range: Range<usize>) -> Self {

@@ -80,6 +80,8 @@ pub use commands::{Draw, DrawInstances};
 #[cfg(target_os = "vita")]
 pub use device::{Context, Fence};
 #[cfg(target_os = "vita")]
+pub use memory::SampledMemory;
+#[cfg(target_os = "vita")]
 pub use program::{Program, Uniform, UniformValue};
 #[cfg(target_os = "vita")]
 pub use resources::{DepthStencil, Framebuffer, IndexBuffer, Target, Texture, VertexBuffer};

@@ -347,6 +347,74 @@ impl Context {
     ) -> Result<Texture> {
         self.allocate_texture(size, format, None, false, 1, memory)
     }
+
+    /// Import packed RGBA8 from page-aligned native MAIN memory for clamped
+    /// sampling. Every submitted reader retains the owner to fragment completion.
+    pub fn import_rgba(
+        &self,
+        memory: &SampledMemory,
+        rgba: &[u8],
+        size: [u32; 2],
+    ) -> Result<Texture> {
+        self.check("import sampled memory")?;
+        if rgba.as_ptr() as usize & 15 != 0
+            || size.iter().any(|&n| n == 0 || n > 4096)
+            || size[0] & 3 != 0
+        {
+            return Err(Error::Invalid("imported RGBA layout"));
+        }
+        let stride = size[0] * 4;
+        let bytes = (stride * size[1]) as usize;
+        let offset = (rgba.as_ptr() as usize)
+            .checked_sub(memory.0.base)
+            .filter(|_| rgba.len() == bytes)
+            .ok_or(Error::Invalid("imported RGBA address"))?;
+        let end = offset
+            .checked_add(bytes)
+            .filter(|&end| end <= memory.0.capacity as usize)
+            .ok_or(Error::Invalid("imported RGBA extent"))?;
+        let mut imports = self.0.sampled_imports.borrow_mut();
+        imports.retain(|weak| weak.strong_count() != 0);
+        let existing = imports
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .find(|mapped| mapped.matches(memory));
+        let mapped = if let Some(existing) = existing {
+            existing
+        } else {
+            let mapped = super::memory::External::map(memory, &self.0.core.fault)?;
+            imports.push(Rc::downgrade(&mapped));
+            mapped
+        };
+        let allocation = Allocation::external(mapped, offset..end);
+        let mut raw = unsafe { core::mem::zeroed() };
+        sdk("initialize imported RGBA", unsafe {
+            sceGxmTextureInitLinearStrided(
+                &mut raw,
+                allocation.ptr().cast(),
+                texture_format(TextureFormat::Rgba8),
+                size[0],
+                size[1],
+                stride,
+            )
+        })?;
+        Ok(Texture(Rc::new(TextureInner {
+            allocation,
+            raw: Cell::new(raw),
+            size,
+            format: TextureFormat::Rgba8,
+            layout: TextureLayout {
+                bytes,
+                row_stride_bytes: stride as usize,
+            },
+            strided: true,
+            read_only: true,
+            storage: TargetStorage::Linear,
+            mip_count: 1,
+            macrocell: None,
+            owner: self.0.core.clone(),
+        })))
+    }
     /// Copy a complete tightly packed linear RGBA8 image using synchronous DMA.
     /// The source slice remains borrowed until DMA completion. Callers needing
     /// an in-flight overwrite or a subrectangle use [`Self::upload`].

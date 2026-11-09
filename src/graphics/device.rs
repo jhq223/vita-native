@@ -338,6 +338,7 @@ pub(super) struct Clear {
     pub colors: [Uniform; 2],
 }
 pub(super) struct Inner {
+    pub sampled_imports: RefCell<Vec<std::rc::Weak<super::memory::External>>>,
     pub timing: super::timing::Timings,
     pub core: Rc<Core>,
     pub state: RefCell<State>,
@@ -466,6 +467,7 @@ impl Context {
             imported_video_bytes: Rc::new(Cell::new(0)),
         });
         let context = Self(Rc::new(Inner {
+            sampled_imports: RefCell::new(Vec::new()),
             timing: super::timing::Timings::default(),
             core,
             state: RefCell::new(State {
