@@ -205,11 +205,26 @@ impl Context {
     /// Ordinary framebuffers without a write region cover their physical target.
     /// A macrotile cell includes its padding beyond the logical sampled view.
     pub fn clear(&self, target: Target<'_>, color: [f32; 4]) -> Result<()> {
+        self.clear_inner(target, color, None)
+    }
+    /// Replace color within an x/y/width/height rectangle in target pixels.
+    /// The rectangle is clipped to the logical target and its write region.
+    /// Unaligned internal edges require a clip uniform in the clear program.
+    pub fn clear_rect(&self, target: Target<'_>, rect: [u32; 4], color: [f32; 4]) -> Result<()> {
+        self.clear_inner(target, color, Some(rect))
+    }
+    fn clear_inner(
+        &self,
+        target: Target<'_>,
+        color: [f32; 4],
+        scissor: Option<[u32; 4]>,
+    ) -> Result<()> {
         let size = match target {
             Target::Screen => self.output_size(),
-            Target::Framebuffer(f) => f
+            Target::Framebuffer(f) if scissor.is_none() => f
                 .macrocell()
                 .map_or_else(|| f.size(), |cell| cell.layout.cell_size()),
+            Target::Framebuffer(f) => f.size(),
         };
         let encoding = self.target(target)?.encoding();
         let index = usize::from(encoding == SurfaceEncoding::Srgb);
@@ -229,10 +244,10 @@ impl Context {
                 textures: &[],
                 uniforms: &[UniformValue::Vec4(&clear.colors[index], color)],
                 blend: Blend::Replace,
-                scissor: None,
+                scissor,
             },
             TextureFilter::Linear,
-            true,
+            scissor.is_none(),
             RasterState::default(),
         )
     }
