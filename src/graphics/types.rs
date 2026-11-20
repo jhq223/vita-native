@@ -292,6 +292,10 @@ pub enum TargetFormat {
 pub enum TextureFormat {
     /// Byte-order RGBA8, sampled as linear premultiplied color.
     Rgba8,
+    /// Byte-order RGB8 with opaque alpha at sampling.
+    Rgb8,
+    /// Single-level P8 indices and a 256-entry premultiplied RGBA8 palette.
+    Indexed8Rgba,
     /// Byte-order BGRA8.
     Bgra8,
     /// Four IEEE half-float components.
@@ -310,8 +314,9 @@ pub enum TextureFormat {
 impl TextureFormat {
     pub(crate) fn pixel_bytes(self) -> usize {
         match self {
-            Self::Luma8 | Self::Coverage8 => 1,
+            Self::Luma8 | Self::Coverage8 | Self::Indexed8Rgba => 1,
             Self::LumaAlpha8 => 2,
+            Self::Rgb8 => 3,
             Self::Rgba16Float => 8,
             _ => 4,
         }

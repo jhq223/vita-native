@@ -118,7 +118,11 @@ alpha 保持线性。读回和采样视图返回存储字节；默认表面直�
 保留块继续计入对应物理域的占用。
 
 纹理通过 `TextureMemory` 选择 CDRAM 或无 CPU 缓存的 MAIN 内存。渲染目标通过
-`TargetFormat` 选择 RGBA8 或单通道 alpha 覆盖。`Config::target_storage` 选择默认线性存储或
+`TargetFormat` 选择 RGBA8 或单通道 alpha 覆盖。采样用的 `Rgb8` 每纹素占三字节，
+采样时返回不透明 alpha。单层 `Indexed8Rgba` 使用八位索引和 256 色预乘 RGBA8 调色板。
+使用 `Context::upload_mip_rows` 上传行，再用 `Context::upload_indexed_palette` 将调色板写入
+同一分配，完成后即可采样。
+`Config::target_storage` 选择默认线性存储或
 32×32 tiled RGBA8 存储；小表面、Coverage8 和扫描输出保持线性。
 `Context::create_target_texture_with_storage` 按 `TargetStorage::layout` 为单次分配覆盖默认布局。
 分配、色表面、采样与 CPU

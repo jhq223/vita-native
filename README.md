@@ -117,6 +117,10 @@ fragment completion. Ordinary draws use one indexed stream.
 
 Textures select CDRAM or uncached MAIN through `TextureMemory`. Render targets
 select RGBA8 or single-channel alpha coverage through `TargetFormat`.
+Sampled `Rgb8` stores three bytes per texel and supplies opaque alpha. Single-level
+`Indexed8Rgba` uses 8-bit indices and a 256-entry premultiplied RGBA8 palette.
+`Context::upload_mip_rows` uploads rows and `Context::upload_indexed_palette`
+uploads the palette into the same allocation before sampling.
 `Config::target_storage` selects linear storage (default) or 32×32 tiled RGBA8
 storage. Small surfaces, Coverage8 and scanout stay linear.
 `Context::create_target_texture_with_storage` overrides the default for one

@@ -178,6 +178,8 @@ pub struct IndexBuffer {
 pub(super) fn texture_format(f: TextureFormat) -> u32 {
     match f {
         TextureFormat::Rgba8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+        TextureFormat::Rgb8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR,
+        TextureFormat::Indexed8Rgba => SCE_GXM_TEXTURE_FORMAT_P8_ABGR,
         TextureFormat::Bgra8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB,
         TextureFormat::Rgba16Float => SCE_GXM_TEXTURE_FORMAT_F16F16F16F16_ABGR,
         TextureFormat::Luma8 => SCE_GXM_TEXTURE_FORMAT_U8_1RRR,
@@ -312,6 +314,14 @@ impl Context {
             }
         };
         sdk("initialize GXM texture", result)?;
+        if format == TextureFormat::Indexed8Rgba {
+            let offset = l.bytes - layout::PALETTE_BYTES;
+            // The palette sits in the same mapped allocation as the indices.
+            let palette = unsafe { allocation.ptr().cast::<u8>().add(offset) };
+            sdk("bind texture palette", unsafe {
+                sceGxmTextureSetPalette(&mut raw, palette.cast())
+            })?;
+        }
         sdk("texture U clamp", unsafe {
             sceGxmTextureSetUAddrMode(&mut raw, SCE_GXM_TEXTURE_ADDR_CLAMP)
         })?;
@@ -332,6 +342,8 @@ impl Context {
         })))
     }
     /// Allocate an ordinary sampled texture with the pure `texture_layout` contract.
+    /// Initialize indexed data with [`Self::upload_mip_rows`] and
+    /// [`Self::upload_indexed_palette`] before sampling.
     pub fn create_texture(
         &self,
         size: [u32; 2],
@@ -341,6 +353,8 @@ impl Context {
         self.allocate_texture(size, format, None, false, 1, memory)
     }
     /// Allocate a complete sampled chain; count includes the base level (SDK mipCount).
+    /// Indexed textures accept exactly one level. Initialize them with
+    /// [`Self::upload_mip_rows`] and [`Self::upload_indexed_palette`] before sampling.
     pub fn create_mip_texture(
         &self,
         size: [u32; 2],
@@ -352,6 +366,7 @@ impl Context {
     }
     /// Write rows of an ordinary uncompressed sampled mip texture after its readers finish.
     /// Source bytes are consumed synchronously; padding follows the native mip layout.
+    /// For indexed textures, this updates index rows without changing the palette.
     pub fn upload_mip_rows(
         &self,
         t: &Texture,
@@ -381,6 +396,18 @@ impl Context {
                 &data[y * stride..y * stride + packed],
             );
         }
+        Ok(())
+    }
+    /// Write a P8 texture's 256 premultiplied RGBA8 entries after its readers finish.
+    /// This leaves the index rows unchanged.
+    pub fn upload_indexed_palette(&self, t: &Texture, entries: &[u8; 1024]) -> Result<()> {
+        self.same(&t.0.owner)?;
+        if t.format() != TextureFormat::Indexed8Rgba || !t.0.allocation.writable() {
+            return Err(Error::Invalid("indexed texture palette"));
+        }
+        self.await_allocation(&t.0.allocation)?;
+        t.0.allocation
+            .write(t.0.layout.bytes - layout::PALETTE_BYTES, entries);
         Ok(())
     }
     /// Allocate the exact storage and addressing reported by `target_layout`.
@@ -526,7 +553,11 @@ impl Context {
             }
             return Ok(());
         }
-        if !t.0.allocation.used() {
+        if bpp == 3 || !t.0.allocation.used() {
+            // PTLA has no raw 24-bit transfer mode.
+            if bpp == 3 {
+                self.await_allocation(&t.0.allocation)?;
+            }
             for y in 0..size[1] as usize {
                 t.0.allocation.write(
                     (origin[1] as usize + y) * t.0.layout.row_stride_bytes
