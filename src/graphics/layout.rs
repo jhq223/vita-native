@@ -74,12 +74,14 @@ pub struct TargetFootprint {
 /// Exact mapped texture payload. BC dimensions are physical power-of-two extents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureLayout {
-    /// Exact mapped payload bytes; excludes suballocator alignment gaps.
+    /// Exact mapped payload bytes, including the palette for indexed textures.
+    /// Excludes suballocator alignment gaps.
     pub bytes: usize,
     /// Scanline stride including padding. Tiled render-target views split rows
     /// across tiles; `Texture::target_storage` identifies their addressing.
     pub row_stride_bytes: usize,
 }
+pub(super) const PALETTE_BYTES: usize = 256 * 4;
 pub(crate) fn validate_size(size: [u32; 2]) -> Result<()> {
     if size.contains(&0) || size.iter().any(|&v| v > 4096) {
         return Err(Error::Invalid("texture size (1..4096)"));
@@ -121,6 +123,8 @@ pub(crate) fn target_layout_for(
 }
 /// Pure ordinary sampled-texture layout, used before native allocation/admission.
 /// Linear row pitch rounds width to eight texels; compressed bytes remain block payload.
+/// Indexed textures store the palette in the final 1,024 bytes after the
+/// index rows and padding to a 64-byte boundary.
 pub fn texture_layout(size: [u32; 2], format: TextureFormat) -> Result<TextureLayout> {
     validate_size(size)?;
     if format.compressed() {
@@ -139,8 +143,13 @@ pub fn texture_layout(size: [u32; 2], format: TextureFormat) -> Result<TextureLa
         });
     }
     let row = (size[0] as usize).next_multiple_of(8) * format.pixel_bytes();
+    let bytes = row * size[1] as usize;
     Ok(TextureLayout {
-        bytes: row * size[1] as usize,
+        bytes: if format == TextureFormat::Indexed8Rgba {
+            bytes.next_multiple_of(64) + PALETTE_BYTES
+        } else {
+            bytes
+        },
         row_stride_bytes: row,
     })
 }
@@ -161,10 +170,20 @@ pub fn mip_layout(
     count: u32,
     level: u32,
 ) -> Result<MipLayout> {
-    texture_layout(size, format)?;
-    if count == 0 || count > 32 - size.into_iter().max().unwrap().leading_zeros() || level >= count
+    let base = texture_layout(size, format)?;
+    if count == 0
+        || count > 32 - size.into_iter().max().unwrap().leading_zeros()
+        || level >= count
+        || (format == TextureFormat::Indexed8Rgba && count != 1)
     {
         return Err(Error::Invalid("texture mip count"));
+    }
+    if count == 1 {
+        return Ok(MipLayout {
+            offset: 0,
+            size,
+            layout: base,
+        });
     }
     let mut offset = 0;
     for i in 0..=level {
@@ -182,13 +201,9 @@ pub fn mip_layout(
             }
         } else {
             let row = extent[0].next_multiple_of(8) as usize * format.pixel_bytes();
-            let bytes = if count == 1 {
-                row * extent[1] as usize
-            } else {
-                ((size[0].next_power_of_two() >> i).max(8) as usize)
-                    * ((size[1].next_power_of_two() >> i).max(1) as usize)
-                    * format.pixel_bytes()
-            };
+            let bytes = ((size[0].next_power_of_two() >> i).max(8) as usize)
+                * ((size[1].next_power_of_two() >> i).max(1) as usize)
+                * format.pixel_bytes();
             TextureLayout {
                 row_stride_bytes: row,
                 bytes,
@@ -276,6 +291,29 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn rgb8_and_indexed_layout_reserve_exact_native_bytes() {
+        let size = [960, 540];
+        assert_eq!(
+            mip_texture_layout(size, TextureFormat::Rgb8, 1).unwrap(),
+            TextureLayout {
+                bytes: 1_555_200,
+                row_stride_bytes: 2_880,
+            }
+        );
+        assert_eq!(
+            mip_texture_layout(size, TextureFormat::Indexed8Rgba, 1).unwrap(),
+            TextureLayout {
+                bytes: 519_424,
+                row_stride_bytes: 960,
+            }
+        );
+        let short = texture_layout([9, 2], TextureFormat::Indexed8Rgba).unwrap();
+        assert_eq!(short.row_stride_bytes, 16);
+        assert_eq!(short.bytes - PALETTE_BYTES, 64);
+        assert!(mip_texture_layout(size, TextureFormat::Indexed8Rgba, 2).is_err());
+    }
+
     #[test]
     fn tiled_admission_bounds_each_per_allocation_storage_choice() {
         for w in (1..=4096).step_by(37) {
