@@ -132,7 +132,7 @@ pub fn texture_layout(size: [u32; 2], format: TextureFormat) -> Result<TextureLa
             return Err(Error::Invalid("BC physical power-of-two dimensions"));
         }
         let row = size[0] as usize / 4
-            * if format == TextureFormat::Bc1Rgb {
+            * if matches!(format, TextureFormat::Bc1Rgb | TextureFormat::SrgbBc1Rgb) {
                 8
             } else {
                 16
@@ -190,7 +190,7 @@ pub fn mip_layout(
         let extent = size.map(|v| (v >> i).max(1));
         let layout = if format.compressed() {
             let row = extent[0].div_ceil(4) as usize
-                * if format == TextureFormat::Bc1Rgb {
+                * if matches!(format, TextureFormat::Bc1Rgb | TextureFormat::SrgbBc1Rgb) {
                     8
                 } else {
                     16
@@ -291,6 +291,40 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn srgb_formats_preserve_upload_pitch_mip_offsets_and_bc_layout() {
+        for (linear, srgb, size, levels) in [
+            (TextureFormat::Rgb8, TextureFormat::SrgbRgb8, [17, 9], 1),
+            (TextureFormat::Rgba8, TextureFormat::SrgbRgba8, [17, 9], 5),
+            (
+                TextureFormat::Bc1Rgb,
+                TextureFormat::SrgbBc1Rgb,
+                [32, 16],
+                6,
+            ),
+            (
+                TextureFormat::Bc3Rgba,
+                TextureFormat::SrgbBc3Rgba,
+                [16, 32],
+                6,
+            ),
+        ] {
+            assert_eq!(
+                texture_layout(size, linear).unwrap(),
+                texture_layout(size, srgb).unwrap()
+            );
+            assert_eq!(
+                mip_texture_layout(size, linear, levels).unwrap(),
+                mip_texture_layout(size, srgb, levels).unwrap()
+            );
+            for level in 0..levels {
+                assert_eq!(
+                    mip_layout(size, linear, levels, level).unwrap(),
+                    mip_layout(size, srgb, levels, level).unwrap()
+                );
+            }
+        }
+    }
     #[test]
     fn rgb8_and_indexed_layout_reserve_exact_native_bytes() {
         let size = [960, 540];

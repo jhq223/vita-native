@@ -126,6 +126,11 @@ alpha 保持线性。读回和采样视图返回存储字节；默认表面直�
 采样时返回不透明 alpha。单层 `Indexed8Rgba` 使用八位索引和 256 色预乘 RGBA8 调色板。
 使用 `Context::upload_mip_rows` 上传行，再用 `Context::upload_indexed_palette` 将调色板写入
 同一分配，完成后即可采样。
+
+`SrgbRgb8`、`SrgbRgba8`、`SrgbBc1Rgb` 和 `SrgbBc3Rgba` 保持对应字节或块布局，
+在采样纹理中启用 RGB gamma 转换，alpha 保持线性。RGB 保存线性预乘值的 sRGB 编码，
+格式本身不会为直通 alpha 输入做预乘。`SrgbRgba8` 帧缓冲的 `SurfaceEncoding`
+独立控制写回，因此加载解码器可用 `Linear` 写入编码字节，再由采样器进行 gamma 转换。
 `Config::target_storage` 选择默认线性存储或
 32×32 tiled RGBA8 存储；小表面、Coverage8 和扫描输出保持线性。
 `Context::create_target_texture_with_storage` 按 `TargetStorage::layout` 为单次分配覆盖默认布局。

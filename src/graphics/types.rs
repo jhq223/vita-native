@@ -334,19 +334,31 @@ pub enum TextureFormat {
     Bc1Rgb,
     /// Portable row-major BC3 blocks with native alpha.
     Bc3Rgba,
+    /// BC1 sRGB RGB, decoded by the sampler before filtering; alpha is opaque.
+    SrgbBc1Rgb,
+    /// BC3 sRGB-encoded premultiplied RGB with linear alpha, decoded before filtering.
+    SrgbBc3Rgba,
+    /// Opaque byte-order sRGB RGB8, decoded by the sampler before filtering.
+    SrgbRgb8,
+    /// Byte-order sRGB RGBA8. RGB is decoded before filtering; alpha is linear.
+    /// Framebuffer encoding separately controls whether writes apply gamma.
+    SrgbRgba8,
 }
 impl TextureFormat {
     pub(crate) fn pixel_bytes(self) -> usize {
         match self {
             Self::Luma8 | Self::Coverage8 | Self::Indexed8Rgba => 1,
             Self::LumaAlpha8 => 2,
-            Self::Rgb8 => 3,
+            Self::Rgb8 | Self::SrgbRgb8 => 3,
             Self::Rgba16Float => 8,
             _ => 4,
         }
     }
     pub(crate) fn compressed(self) -> bool {
-        matches!(self, Self::Bc1Rgb | Self::Bc3Rgba)
+        matches!(
+            self,
+            Self::Bc1Rgb | Self::Bc3Rgba | Self::SrgbBc1Rgb | Self::SrgbBc3Rgba
+        )
     }
 }
 /// Hardware minification/magnification selection for a draw.
