@@ -88,6 +88,9 @@ shader 生成及常量颜色混合模拟由调用方实现。
 `ClearProgram` 描述应用的清空程序及参数名。程序创建后由绘制复用。
 `FragmentOutput::Declared` 接收由 `__nativecolor` 声明输出格式和混合的程序，
 绘制时使用替换模式。
+`FragmentOutput::Adaptive` 为每种请求的混合预备线性 packed 和 sRGB half4 变体，
+绘制时按表面编码选择，不在提交过程中打补丁。
+`Context::srgb_texture_view` 为 RGBA8 目标建立只读的 gamma 解码别名，保留同一像素分配。
 `Config::display_encoding` 和 `Context::framebuffer_encoded` 可选择 sRGB 写回。
 对应表面通过 `FragmentOutput::Srgb` 的 half4 程序接收线性颜色，GPU 写回时编码 RGB，
 alpha 保持线性。读回和采样视图返回存储字节；默认表面直接保存 RGBA8。
