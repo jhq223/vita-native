@@ -317,14 +317,18 @@ impl Context {
         if state.requires_depth_stencil() && target.0.depth_stencil.is_none() {
             return Err(Error::Invalid("draw requires a depth/stencil attachment"));
         }
-        let blend_index = d
+        let mut blend_index = d
             .program
             .0
             .fragment
             .iter()
             .position(|(blend, _)| *blend == d.blend)
             .ok_or(Error::Invalid("blend variant was not prepared"))?;
-        if (target.encoding() == SurfaceEncoding::Srgb)
+        if d.program.0.output == FragmentOutput::Adaptive {
+            if target.encoding() == SurfaceEncoding::Srgb {
+                blend_index += d.program.0.fragment.len() / 2;
+            }
+        } else if (target.encoding() == SurfaceEncoding::Srgb)
             != (d.program.0.output == FragmentOutput::Srgb)
         {
             return Err(Error::Invalid(

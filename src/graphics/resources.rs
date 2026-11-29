@@ -182,8 +182,8 @@ pub struct IndexBuffer {
 }
 pub(super) fn texture_format(f: TextureFormat) -> u32 {
     match f {
-        TextureFormat::Rgba8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
-        TextureFormat::Rgb8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR,
+        TextureFormat::Rgba8 | TextureFormat::SrgbRgba8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+        TextureFormat::Rgb8 | TextureFormat::SrgbRgb8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR,
         TextureFormat::Indexed8Rgba => SCE_GXM_TEXTURE_FORMAT_P8_ABGR,
         TextureFormat::Bgra8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB,
         TextureFormat::Rgba16Float => SCE_GXM_TEXTURE_FORMAT_F16F16F16F16_ABGR,
@@ -191,8 +191,8 @@ pub(super) fn texture_format(f: TextureFormat) -> u32 {
         TextureFormat::Luma8 => SCE_GXM_TEXTURE_FORMAT_U8_1RRR,
         TextureFormat::Coverage8 => SCE_GXM_TEXTURE_FORMAT_U8_RRRR,
         TextureFormat::LumaAlpha8 => SCE_GXM_TEXTURE_FORMAT_U8U8_GRRR,
-        TextureFormat::Bc1Rgb => SCE_GXM_TEXTURE_FORMAT_UBC1_1BGR,
-        TextureFormat::Bc3Rgba => SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR,
+        TextureFormat::Bc1Rgb | TextureFormat::SrgbBc1Rgb => SCE_GXM_TEXTURE_FORMAT_UBC1_1BGR,
+        TextureFormat::Bc3Rgba | TextureFormat::SrgbBc3Rgba => SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR,
     }
 }
 pub(super) fn rt_params(size: [u32; 2], scenes: u16) -> SceGxmRenderTargetParams {
@@ -320,6 +320,17 @@ impl Context {
             }
         };
         sdk("initialize GXM texture", result)?;
+        if matches!(
+            format,
+            TextureFormat::SrgbBc1Rgb
+                | TextureFormat::SrgbBc3Rgba
+                | TextureFormat::SrgbRgb8
+                | TextureFormat::SrgbRgba8
+        ) {
+            sdk("texture sRGB decode", unsafe {
+                sceGxmTextureSetGammaMode(&mut raw, SCE_GXM_TEXTURE_GAMMA_BGR)
+            })?;
+        }
         if format == TextureFormat::Indexed8Rgba {
             let offset = l.bytes - layout::PALETTE_BYTES;
             // The palette sits in the same mapped allocation as the indices.
@@ -454,6 +465,38 @@ impl Context {
             )
         })
     }
+    /// Read-only sRGB sampling alias of one RGBA8 target allocation. Pixel bytes
+    /// and their existing writer remain owned by the original texture. The
+    /// alias is valid after an encoded write, and retains all native readers.
+    pub fn srgb_texture_view(&self, texture: &Texture) -> Result<Texture> {
+        self.same(&texture.0.owner)?;
+        if texture.format() != TextureFormat::Rgba8
+            || texture.mip_count() != 1
+            || texture.0.macrocell.is_some()
+        {
+            return Err(Error::Invalid(
+                "sRGB view requires an ordinary RGBA8 target",
+            ));
+        }
+        let mut raw = texture.0.raw.get();
+        sdk("sceGxmTextureSetGammaMode", unsafe {
+            sceGxmTextureSetGammaMode(&mut raw, SCE_GXM_TEXTURE_GAMMA_BGR)
+        })?;
+        Ok(Texture(Rc::new(TextureInner {
+            allocation: texture.0.allocation.clone(),
+            raw: Cell::new(raw),
+            size: texture.size(),
+            format: TextureFormat::SrgbRgba8,
+            layout: texture.0.layout,
+            strided: texture.0.strided,
+            read_only: true,
+            storage: texture.0.storage,
+            mip_count: 1,
+            macrocell: None,
+            owner: self.0.core.clone(),
+        })))
+    }
+
     /// Allocate a complete sampled chain; count includes the base level (SDK mipCount).
     /// Indexed textures accept exactly one level. Initialize them with
     /// [`Self::upload_mip_rows`] and [`Self::upload_indexed_palette`] before sampling.
@@ -586,7 +629,10 @@ impl Context {
         let dst = unsafe {
             core::slice::from_raw_parts_mut(t.0.allocation.ptr().cast(), t.0.layout.bytes)
         };
-        let n = if t.format() == TextureFormat::Bc1Rgb {
+        let n = if matches!(
+            t.format(),
+            TextureFormat::Bc1Rgb | TextureFormat::SrgbBc1Rgb
+        ) {
             8
         } else {
             16
@@ -986,12 +1032,15 @@ impl Context {
             return Err(Error::Invalid("read-only texture framebuffer"));
         }
         if encoding == SurfaceEncoding::Srgb
-            && !matches!(t.format(), TextureFormat::Rgba8 | TextureFormat::Bgra8)
+            && !matches!(
+                t.format(),
+                TextureFormat::Rgba8 | TextureFormat::Bgra8 | TextureFormat::SrgbRgba8
+            )
         {
             return Err(Error::Unsupported("sRGB color surface format"));
         }
         let format = match t.format() {
-            TextureFormat::Rgba8 => SCE_GXM_COLOR_FORMAT_A8B8G8R8,
+            TextureFormat::Rgba8 | TextureFormat::SrgbRgba8 => SCE_GXM_COLOR_FORMAT_A8B8G8R8,
             TextureFormat::Bgra8 => SCE_GXM_COLOR_FORMAT_A8R8G8B8,
             TextureFormat::Coverage8 => SCE_GXM_COLOR_FORMAT_U8_A,
             _ => return Err(Error::Unsupported("framebuffer color format")),

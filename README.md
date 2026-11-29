@@ -126,6 +126,10 @@ clip uniform can be `None` for a shader without fragment discard. Programs are
 prepared once and reused by draws.
 `FragmentOutput::Declared` accepts `__nativecolor` programs that own blending and
 the output register format; their draws use replacement mode.
+`FragmentOutput::Adaptive` prepares both packed linear and half4 sRGB variants
+for every requested blend. Draws select the variant matching the surface without
+patching during submission. `Context::srgb_texture_view` provides a read-only
+gamma-decoding alias of an RGBA8 target, retaining the same pixel allocation.
 `Config::display_encoding` and `Context::framebuffer_encoded` can select sRGB
 writeback. These surfaces accept linear colors through `FragmentOutput::Srgb`
 half4 programs; the pixel backend encodes RGB on store and preserves alpha.
@@ -139,6 +143,12 @@ fragment completion. Ordinary draws use one indexed stream.
 
 Textures select CDRAM or uncached MAIN through `TextureMemory`. Render targets
 select RGBA8 or single-channel alpha coverage through `TargetFormat`.
+`SrgbRgb8`, `SrgbRgba8`, `SrgbBc1Rgb` and `SrgbBc3Rgba` keep the corresponding
+byte/block layouts and enable RGB gamma conversion in the sampled texture.
+Alpha remains linear. The format encodes linear-premultiplied RGB through sRGB;
+it does not premultiply straight-alpha input. A `SrgbRgba8` framebuffer's
+`SurfaceEncoding` independently controls writeback, so an upload decoder can
+write encoded bytes with `Linear` and later sample them with gamma conversion.
 Sampled `Rgb8` stores three bytes per texel and supplies opaque alpha. Single-level
 `Indexed8Rgba` uses 8-bit indices and a 256-entry premultiplied RGBA8 palette.
 `Context::upload_mip_rows` uploads rows and `Context::upload_indexed_palette`

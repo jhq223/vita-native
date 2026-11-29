@@ -221,7 +221,7 @@ mod tests {
         }
         let mut output = [0.0; 34];
         sample_grid(layout, [31, 31], [17, 2], [2, 2], &tiles, &mut output);
-        for (y, row) in output.chunks_exact(17).enumerate() {
+        for (y, row) in output.as_chunks::<17>().0.iter().enumerate() {
             for (x, value) in row.iter().enumerate() {
                 assert_eq!(*value, (1000 * (31 + 2 * y) + 31 + 2 * x) as f32);
             }
