@@ -381,7 +381,19 @@ impl Context {
             vertex_id: core::ptr::null_mut(),
             fragment_id: core::ptr::null_mut(),
             vertex: [core::ptr::null_mut(); 2],
-            fragment: blends.iter().map(|&b| (b, core::ptr::null_mut())).collect(),
+            fragment: blends
+                .iter()
+                .cycle()
+                .take(
+                    blends.len()
+                        * if output == FragmentOutput::Adaptive {
+                            2
+                        } else {
+                            1
+                        },
+                )
+                .map(|&blend| (blend, core::ptr::null_mut()))
+                .collect(),
             clip,
             stride,
             attributes: attributes.to_vec(),
@@ -469,7 +481,9 @@ impl Context {
                     inner.fragment_id,
                     if output == FragmentOutput::Declared {
                         SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED
-                    } else if output == FragmentOutput::Srgb {
+                    } else if output == FragmentOutput::Srgb
+                        || output == FragmentOutput::Adaptive && blend >= blends.len()
+                    {
                         SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4
                     } else {
                         SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4

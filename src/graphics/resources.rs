@@ -465,6 +465,38 @@ impl Context {
             )
         })
     }
+    /// Read-only sRGB sampling alias of one RGBA8 target allocation. Pixel bytes
+    /// and their existing writer remain owned by the original texture. The
+    /// alias is valid after an encoded write, and retains all native readers.
+    pub fn srgb_texture_view(&self, texture: &Texture) -> Result<Texture> {
+        self.same(&texture.0.owner)?;
+        if texture.format() != TextureFormat::Rgba8
+            || texture.mip_count() != 1
+            || texture.0.macrocell.is_some()
+        {
+            return Err(Error::Invalid(
+                "sRGB view requires an ordinary RGBA8 target",
+            ));
+        }
+        let mut raw = texture.0.raw.get();
+        sdk("sceGxmTextureSetGammaMode", unsafe {
+            sceGxmTextureSetGammaMode(&mut raw, SCE_GXM_TEXTURE_GAMMA_BGR)
+        })?;
+        Ok(Texture(Rc::new(TextureInner {
+            allocation: texture.0.allocation.clone(),
+            raw: Cell::new(raw),
+            size: texture.size(),
+            format: TextureFormat::SrgbRgba8,
+            layout: texture.0.layout,
+            strided: texture.0.strided,
+            read_only: true,
+            storage: texture.0.storage,
+            mip_count: 1,
+            macrocell: None,
+            owner: self.0.core.clone(),
+        })))
+    }
+
     /// Allocate a complete sampled chain; count includes the base level (SDK mipCount).
     /// Indexed textures accept exactly one level. Initialize them with
     /// [`Self::upload_mip_rows`] and [`Self::upload_indexed_palette`] before sampling.

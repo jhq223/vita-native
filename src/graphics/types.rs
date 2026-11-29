@@ -111,7 +111,7 @@ pub enum SurfaceEncoding {
     #[default]
     Linear,
     /// Encode linear RGB to sRGB in the pixel backend; alpha remains linear.
-    /// Draws use `FragmentOutput::Srgb` and 64-bit half4 output registers.
+    /// Draws use `FragmentOutput::Srgb` or `Adaptive` and half4 output registers.
     Srgb,
 }
 /// Fixed GPU infrastructure and soft idle-cache retention targets.
@@ -468,6 +468,9 @@ pub struct ClearProgram<'a> {
 /// How a fragment program produces the final color-surface value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FragmentOutput {
+    /// Prepare both packed linear and half4 sRGB blend variants. Draw selects
+    /// the already prepared output matching its surface; no draw-time patching.
+    Adaptive,
     /// The SDK patches RGBA8 replacement and premultiplied source-over variants.
     #[default]
     Patched,

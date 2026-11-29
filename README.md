@@ -126,6 +126,10 @@ clip uniform can be `None` for a shader without fragment discard. Programs are
 prepared once and reused by draws.
 `FragmentOutput::Declared` accepts `__nativecolor` programs that own blending and
 the output register format; their draws use replacement mode.
+`FragmentOutput::Adaptive` prepares both packed linear and half4 sRGB variants
+for every requested blend. Draws select the variant matching the surface without
+patching during submission. `Context::srgb_texture_view` provides a read-only
+gamma-decoding alias of an RGBA8 target, retaining the same pixel allocation.
 `Config::display_encoding` and `Context::framebuffer_encoded` can select sRGB
 writeback. These surfaces accept linear colors through `FragmentOutput::Srgb`
 half4 programs; the pixel backend encodes RGB on store and preserves alpha.
