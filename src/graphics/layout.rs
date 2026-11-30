@@ -121,13 +121,18 @@ pub(crate) fn target_layout_for(
         storage: TargetStorage::Linear,
     })
 }
+
+pub(crate) fn texture_columns_aligned(format: TextureFormat, origin: u32, width: u32) -> bool {
+    format != TextureFormat::Yuv422 || (origin.is_multiple_of(2) && width.is_multiple_of(2))
+}
+
 /// Pure ordinary sampled-texture layout, used before native allocation/admission.
 /// Linear row pitch rounds width to eight texels; compressed bytes remain block payload.
 /// Indexed textures store the palette in the final 1,024 bytes after the
 /// index rows and padding to a 64-byte boundary.
 pub fn texture_layout(size: [u32; 2], format: TextureFormat) -> Result<TextureLayout> {
     validate_size(size)?;
-    if format == TextureFormat::Yuv422 && !size[0].is_multiple_of(2) {
+    if !texture_columns_aligned(format, 0, size[0]) {
         return Err(Error::Invalid(
             "packed YUV requires complete horizontal pairs",
         ));
@@ -365,6 +370,10 @@ mod tests {
         );
         assert!(mip_texture_layout([800, 450], format, 2).is_err());
         assert!(texture_layout([799, 450], format).is_err());
+        assert!(texture_columns_aligned(format, 2, 4));
+        assert!(!texture_columns_aligned(format, 1, 4));
+        assert!(!texture_columns_aligned(format, 2, 3));
+        assert!(texture_columns_aligned(TextureFormat::LumaAlpha8, 1, 3));
     }
 
     #[test]
