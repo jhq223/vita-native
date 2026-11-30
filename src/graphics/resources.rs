@@ -665,6 +665,7 @@ impl Context {
     /// Consume CPU rows before returning. In-flight linear textures use staged
     /// GPU copies ordered between fragment scenes. Tiled targets wait for their
     /// own users and scatter CPU rows into the configured tile layout.
+    /// Packed YUV422 uploads require an even horizontal origin and width.
     pub fn upload(
         &self,
         t: &Texture,
@@ -680,6 +681,7 @@ impl Context {
         if size.contains(&0)
             || t.is_read_only()
             || t.format().compressed()
+            || !layout::texture_columns_aligned(t.format(), origin[0], size[0])
             || stride < row
             || layout::upload_span(size[1], stride, row).is_none_or(|span| span > data.len())
             || (0..2).any(|i| {
