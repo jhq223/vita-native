@@ -184,6 +184,7 @@ pub(super) fn texture_format(f: TextureFormat) -> u32 {
     match f {
         TextureFormat::Rgba8 | TextureFormat::SrgbRgba8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
         TextureFormat::Rgb8 | TextureFormat::SrgbRgb8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR,
+        TextureFormat::Yuv422 => SCE_GXM_TEXTURE_FORMAT_YUYV422_CSC0,
         TextureFormat::Indexed8Rgba => SCE_GXM_TEXTURE_FORMAT_P8_ABGR,
         TextureFormat::Bgra8 => SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB,
         TextureFormat::Rgba16Float => SCE_GXM_TEXTURE_FORMAT_F16F16F16F16_ABGR,

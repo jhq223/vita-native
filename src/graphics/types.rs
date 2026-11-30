@@ -316,6 +316,8 @@ pub enum TextureFormat {
     Rgba8,
     /// Byte-order RGB8 with opaque alpha at sampling.
     Rgb8,
+    /// Single-level BT.601 limited-range VYUY 4:2:2 pairs, sampled as opaque RGB.
+    Yuv422,
     /// Single-level P8 indices and a 256-entry premultiplied RGBA8 palette.
     Indexed8Rgba,
     /// Byte-order BGRA8.
@@ -348,7 +350,7 @@ impl TextureFormat {
     pub(crate) fn pixel_bytes(self) -> usize {
         match self {
             Self::Luma8 | Self::Coverage8 | Self::Indexed8Rgba => 1,
-            Self::LumaAlpha8 => 2,
+            Self::LumaAlpha8 | Self::Yuv422 => 2,
             Self::Rgb8 | Self::SrgbRgb8 => 3,
             Self::Rgba16Float => 8,
             _ => 4,

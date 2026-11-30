@@ -127,6 +127,11 @@ pub(crate) fn target_layout_for(
 /// index rows and padding to a 64-byte boundary.
 pub fn texture_layout(size: [u32; 2], format: TextureFormat) -> Result<TextureLayout> {
     validate_size(size)?;
+    if format == TextureFormat::Yuv422 && !size[0].is_multiple_of(2) {
+        return Err(Error::Invalid(
+            "packed YUV requires complete horizontal pairs",
+        ));
+    }
     if format.compressed() {
         if size.iter().any(|v| !v.is_power_of_two() || *v < 4) {
             return Err(Error::Invalid("BC physical power-of-two dimensions"));
@@ -174,7 +179,7 @@ pub fn mip_layout(
     if count == 0
         || count > 32 - size.into_iter().max().unwrap().leading_zeros()
         || level >= count
-        || (format == TextureFormat::Indexed8Rgba && count != 1)
+        || (matches!(format, TextureFormat::Indexed8Rgba | TextureFormat::Yuv422) && count != 1)
     {
         return Err(Error::Invalid("texture mip count"));
     }
@@ -346,6 +351,20 @@ mod tests {
         assert_eq!(short.row_stride_bytes, 16);
         assert_eq!(short.bytes - PALETTE_BYTES, 64);
         assert!(mip_texture_layout(size, TextureFormat::Indexed8Rgba, 2).is_err());
+    }
+
+    #[test]
+    fn yuv422_layout_is_single_level_with_two_bytes_per_texel() {
+        let format = TextureFormat::Yuv422;
+        assert_eq!(
+            mip_texture_layout([800, 450], format, 1).unwrap(),
+            TextureLayout {
+                bytes: 720_000,
+                row_stride_bytes: 1_600
+            }
+        );
+        assert!(mip_texture_layout([800, 450], format, 2).is_err());
+        assert!(texture_layout([799, 450], format).is_err());
     }
 
     #[test]
